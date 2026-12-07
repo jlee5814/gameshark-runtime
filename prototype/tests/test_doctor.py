@@ -283,10 +283,9 @@ def test_an_editable_install_runs_the_file_being_edited(tmp_path):
     until the next reinstall."""
     if not Path(sys.executable).with_name("stark").exists():
         pytest.skip("project not installed in this environment (uv sync installs it)")
-    out = subprocess.run(
-        [sys.executable, "-c", "import stark, companion; print(stark.__file__); "
-                               "print(companion.__file__)"],
-        capture_output=True, text=True, timeout=60, check=True, cwd=tmp_path)
+    where = "import stark, companion; print(stark.__file__); print(companion.__file__)"
+    out = subprocess.run([sys.executable, "-c", where], capture_output=True, text=True,
+                         timeout=60, check=True, cwd=tmp_path)
     here = Path(__file__).resolve().parents[1]
     found = [Path(line).resolve() for line in out.stdout.split()]
     if found[0].parent != here:
