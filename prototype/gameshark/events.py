@@ -10,6 +10,11 @@ A handler whose outcome arrives later (an inference call on an executor) returns
 The event then stays pending and claimed in memory until finish acknowledges it or release
 gives it back; replay and redelivery skip claimed events, so one event never runs twice at
 once. Claims are memory only: after a crash the pending row replays as before.
+
+A handler whose destination is unreachable raises EffectUnavailable. The event then stays
+pending and unclaimed with a retry time, exactly like a released deferred event, so an
+outage at a write destination never drops the event, never marks it dead, and never
+stops the owner from serving its other duties.
 """
 
 from __future__ import annotations
@@ -22,7 +27,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from gameshark.clock import Clock
-from gameshark.errors import AmbiguousEffect, BlockedEffect
+from gameshark.errors import AmbiguousEffect, BlockedEffect, EffectUnavailable
 from gameshark.lease import LeaseManager
 from gameshark.lifecycle import CancelToken
 from gameshark.store import write_txn
@@ -106,6 +111,10 @@ class EventRouter:
         except (AmbiguousEffect, BlockedEffect):
             self._set_status(event_id, "dead")   # escalation, do not replay forever
             return "escalated"
+        except EffectUnavailable as exc:
+            # The destination is down, not ambiguous: keep the event and try again later.
+            self._retry[event_id] = time.monotonic() + max(0.0, exc.retry_after)
+            return "deferred"
         if isinstance(out, Deferred):
             if out.retry_at is None:
                 self._claims.add(event_id)
@@ -127,6 +136,9 @@ class EventRouter:
         except (AmbiguousEffect, BlockedEffect):
             self._set_status(event_id, "dead")
             return "escalated"
+        except EffectUnavailable as exc:
+            self._retry[event_id] = time.monotonic() + max(0.0, exc.retry_after)
+            return "deferred"
         self._set_status(event_id, "acked")
         return "acked"
 
@@ -180,7 +192,13 @@ class EventRouter:
                 "type": r["type"],
                 "payload": json.loads(r["payload"]),
             }
-            outcomes.append(self._handle(event))
+            try:
+                outcomes.append(self._handle(event))
+            except PermissionError:
+                # Its capability was revoked after it was accepted: refused, not dropped,
+                # not executed. It stays pending for the day the grant returns, and one
+                # refused event must not keep the owner from recovering everything else.
+                outcomes.append("refused")
         return outcomes
 
     def status(self, event_id: str) -> str | None:

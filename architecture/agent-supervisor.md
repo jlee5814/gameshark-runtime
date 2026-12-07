@@ -108,6 +108,14 @@ result is never read as proof the action did not run. Local fencing guards the l
 write; preventing a stale worker's external effect additionally requires the destination
 to enforce the fence. Working implementation: `../prototype/gameshark/effects.py`.
 
+A destination that cannot be reached is a fourth case, and it is not `UNKNOWN`. `UNKNOWN`
+means the destination can never confirm; an outage means it cannot confirm now. A probe
+or dispatch that fails for that reason raises `EffectUnavailable`: the effect stays
+pending, the event stays unacknowledged with a retry time, recovery continues with every
+other duty, and the next attempt probes before it dispatches. What each class of real
+destination then yields is tabled in
+[Effects over HTTP](../prototype/README.md#effects-over-http-the-failure-boundary).
+
 ## Adapters and authorization boundary
 
 An adapter declares the capabilities it needs. The supervisor grants a frozen capability set at init. Recovery reuses the same grant and never widens it, matching Discord's fixed preload channel boundary.
