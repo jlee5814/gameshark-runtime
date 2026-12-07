@@ -122,6 +122,7 @@ mac/scripts/swiftpm.sh test                                # unit and fake runti
 STARK_INTEGRATION=1 mac/scripts/swiftpm.sh test --filter IntegrationTests   # real daemon
 mac/scripts/demo.sh                                        # eight acceptance checks
 mac/scripts/demo.sh --interactive                          # plus a real mouse drag
+mac/scripts/demo.sh --only updates --interactive           # Phase 4.5A: one update, said once
 ```
 
 `demo.sh` uses `~/.gameshark/demo`, never the everyday database, and writes

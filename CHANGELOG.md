@@ -18,7 +18,10 @@ Versions follow the runtime's own milestones. The package version lives in
 - Phase 4.5A in StarkMac and Stark Pocket: Stark says a claimed update once on the
   device he is on; an unread badge on Stark and beside a bell; a list of unread updates
   with Mark All Read; Everything, Urgent only, Quiet, and a timed quiet. `starkctl`
-  gained `updates`, `ack`, and `attention`. Not yet accepted on a device.
+  gained `updates`, `ack`, and `attention`. Not yet accepted by a person.
+- `mac/scripts/demo.sh --only updates`: the acceptance run drives the real StarkMac
+  through one update (said once, silent after a relaunch and under quiet, listed and
+  read). CI's `swift` job runs it and keeps the app's snapshots.
 
 ### Changed
 

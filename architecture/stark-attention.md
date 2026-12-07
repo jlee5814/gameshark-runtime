@@ -2,8 +2,10 @@
 
 Status: implemented and tested in CI on all three layers. The runtime decides; StarkKit
 decodes, claims, and speaks; StarkMac and Stark Pocket are wired with a badge, a list,
-Mark All Read, and a quiet control. Nothing here has been accepted by hand on a device:
-no one has heard the line or seen the views. The steps are under Acceptance below.
+Mark All Read, and a quiet control. CI also drives the real StarkMac through one update
+against the real runtime. No person has accepted it: no one has heard the line or looked
+at the views, and Stark Pocket has run only in a simulator's unit tests. The steps are
+under Acceptance below.
 
 ## Goal
 
@@ -180,7 +182,14 @@ StarkMac's demo channel gained `starkctl updates open|close`, `starkctl ack`, an
 
 ## Acceptance
 
-Not done. On a Mac with the runtime, StarkMac, and a paired iPhone:
+Not done by a person. `mac/scripts/demo.sh --only updates --interactive` runs steps 1,
+2, 3, 5, and 7 on the Mac alone, on a demo database with a scripted GitHub, and pauses
+so you can confirm what you heard and saw. CI runs the same script without the pauses:
+it proves StarkMac claimed the update, showed that it was saying it, and stayed silent
+afterward, and it keeps the app's own snapshots (`update-spoken.png`,
+`updates-list.png`) as the `starkmac-updates` artifact. Steps 4 and 6 need the iPhone.
+
+On a Mac with the runtime, StarkMac, and a paired iPhone:
 
 1. Watch a pull request and let a check fail. StarkMac says one line, such as
    `widget 42: CI test concluded failure.`, and the badge shows 1 in red on both devices.
@@ -236,7 +245,13 @@ decision recorded and never interrupt; they still count by kind.
   the client on presence, mute, and leaving the screen; a claimed update is spoken once
   and is not a row; marking read needs Stark here and the mode does not; an older
   runtime shows no feed.
-- The views themselves have no tests. CI proves they compile.
+- `prototype/tools/acceptance.py`, step 10 (`mac/scripts/demo.sh --only updates`, in
+  CI's `swift` job, about 30 s): the built `StarkMac.app` against `stark run`. A failed
+  check is claimed by `mac` and shown as being said once; after a relaunch, for an
+  approval, and for a failure under a timed quiet the app stays silent; the list opens;
+  Mark All Read clears both counts; no row enters the conversation.
+- The views have no assertions on what they draw. The acceptance run saves snapshots; no
+  test reads them.
 
 ## Known limitations
 
@@ -253,9 +268,10 @@ decision recorded and never interrupt; they still count by kind.
   the sound loses that interruption. The update stays unread.
 - **`stark ack` on the CLI is not fenced by presence**; it predates this phase and is
   unchanged.
-- **Nothing was accepted on a device.** The Swift code was written without a local
-  compiler. CI built it and ran its tests; no one has heard the line through a real
-  speaker or looked at the badge, the list, or the menu.
+- **No person has accepted it.** The Swift code was written without a local compiler.
+  CI built it, ran its tests, and drove the real StarkMac through one update, but no one
+  has heard the line through a speaker or looked at the badge, the list, or the menu.
+  Stark Pocket's views have never been on a screen.
 - **A banner and a spoken line can coincide.** `stark run --notify` still posts a macOS
   banner for an update StarkMac also says aloud.
 - **The list shows unread updates only**, at most the newest 50, and marks all of them

@@ -60,7 +60,7 @@ observation, not a reliability claim.
 | 4.3B | Stark reads new replies aloud on the surface he is present on | state machines only | yes ([2026-10-18](architecture/stark-voice-output.md#phase-43b-acceptance-physical-iphone-and-starkmac-2026-10-18)) | one silent first relaunch of StarkMac, not reproduced |
 | 4.3C | hold to speak, on device transcript, Send or Insert | state machines only | yes ([2026-10-19](architecture/stark-voice-input.md#phase-43c-acceptance-physical-iphone-and-starkmac-2026-10-19), [retest 2026-10-20](architecture/stark-voice-input.md#phase-43c-retest-physical-iphone-and-starkmac-2026-10-20)) | several steps not verified on hardware; two observations |
 | 4.4B | gym loadout (cap and earbuds), a costume the runtime owns | yes | yes ([2026-10-23](architecture/stark-avatar-loadout.md#phase-44b-acceptance-physical-iphone-and-starkmac-2026-10-23-to-2026-10-24)) | none known |
-| 4.5A | Stark speaks up: the feed on every surface, an attention budget, one interruption per update on the surface that holds presence | yes, on all three layers; the views only compile | no | never heard or seen on a device; a sleeping phone hears nothing ([stark-attention.md](architecture/stark-attention.md)) |
+| 4.5A | Stark speaks up: the feed on every surface, an attention budget, one interruption per update on the surface that holds presence | yes, on all three layers, and the real StarkMac end to end | no | never heard or seen by a person; a sleeping phone hears nothing ([stark-attention.md](architecture/stark-attention.md)) |
 
 ## Guarantees and where they stop
 
