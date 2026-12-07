@@ -54,6 +54,22 @@ jobs:
       - name: Build StarkMac.app
         run: mac/scripts/build-app.sh
 
+      # The real app against the real runtime: a failed check is claimed and said once,
+      # never again after a relaunch, and a quiet is respected. Nobody hears it here.
+      - name: Updates end to end in StarkMac
+        run: mac/scripts/demo.sh --only updates
+
+      - name: Keep what StarkMac rendered
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: starkmac-updates
+          path: |
+            ~/.gameshark/demo/acceptance.md
+            ~/.gameshark/demo/shots
+            ~/.gameshark/demo/daemon-*.log
+          if-no-files-found: ignore
+
   # Stark Pocket (iOS). Not a required check. Unit tests run in a simulator; the live
   # handoff UI tests skip here because they need a runtime and StarkMac on the same Mac
   # (ios/scripts/pocket-demo.sh runs them).

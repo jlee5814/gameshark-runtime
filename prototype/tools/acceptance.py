@@ -7,12 +7,17 @@ for a real mouse drag and a look at the desktop.
 
     uv run python tools/acceptance.py --app ../mac/build/StarkMac.app --ctl <starkctl>
 
+--only updates runs the launch and the Phase 4.5A step alone: a failed check is said once,
+never again after a relaunch, an approval and a quiet stay silent, and the list reads.
+It proves the app claimed and started the line; only a person can say it was heard.
+
 Writes acceptance.md and the snapshots to the demo directory (default ~/.gameshark/demo).
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import signal
@@ -324,6 +329,123 @@ class Demo:
         self.pause("Stark animates through his states. Continue.")
         return f"{len(shown)} animations rendered; scales 2, 3, 1 applied"
 
+    # ------------------------------------------------------------------ updates (4.5A)
+    def feed(self) -> dict:
+        with self.client() as c:
+            return c.call("feed")
+
+    @staticmethod
+    def feed_token(state: str) -> str:
+        """The app's own count from a states.log line: UNREAD/URGENT, then /speaking."""
+        return state.split(" feed=")[1].split()[0] if " feed=" in state else ""
+
+    def spoken_since(self, marker: int) -> int:
+        """How many times an update's line started since marker."""
+        count, on = 0, False
+        for s in self.states()[marker:]:
+            now = self.feed_token(s).endswith("/speaking")
+            count += now and not on
+            on = now
+        return count
+
+    def badge(self, unread: int, urgent: int, what: str) -> None:
+        self.wait(lambda: (self.feed()["unread"], self.feed()["urgent"]) == (unread, urgent),
+                  20, f"{what} in the runtime's feed")
+        self.wait(lambda: self.feed_token(self.last_state()).startswith(f"{unread}/{urgent}"),
+                  10, f"the app's badge to read {unread}/{urgent}")
+
+    def s10_updates(self) -> str:
+        """One update may interrupt once. The fixture plays GitHub; the app is the real one."""
+        pr = "acme/widget#42"
+        stark = [sys.executable, str(ROOT / "stark.py"), "--db", str(self.db)]
+        fixture = self.dir / "github.json"
+        with self.client() as c:
+            assert "feed" in c.call("snapshot").get("features", []), "this runtime has no feed"
+        self.wait(lambda: self.feed_token(self.last_state()) != "", 10,
+                  "a feed= field in states.log (is this StarkMac built from Phase 4.5A?)")
+        was_muted = "/muted" in self.last_state()
+        self.ctl("mute", "off")                 # a muted voice never claims
+        self.ctl("chat", "close")
+        rows = len(self.rows())
+        events = {"check_runs": [failed_check(1, "test")], "reviews": []}
+        fixture.write_text(json.dumps(events))
+        marker = len(self.states())
+        try:
+            # 1. A failed check: said once, by the surface Stark is on.
+            subprocess.run([*stark, "watch", pr, "--backfill"], cwd=ROOT, capture_output=True,
+                           timeout=30, check=True)
+            self.wait(lambda: any(i["announced"] for i in self.feed()["items"]), 30,
+                      "StarkMac to claim the failed check")
+            self.wait(lambda: self.spoken_since(marker) == 1, 5,
+                      "the app to show it is saying the update")
+            self.ctl("snapshot", str(self.shots / "update-spoken.png"))
+            self.pause("Stark said one line: widget 42, CI test concluded failure. Confirm.")
+            ended = "the line ended on its own"
+            try:
+                self.wait(lambda: not self.feed_token(self.last_state()).endswith("/speaking"),
+                          20, "the line to end")
+            except AssertionError:
+                self.ctl("hush")                # no audio device reports no end
+                ended = "the engine reported no end, so it was stopped"
+            self.badge(1, 1, "the failed check")
+            item = self.feed()["items"][0]
+            assert item["announced"] and not item["interrupt"], item
+            assert len(self.rows()) == rows, "an update entered the conversation"
+
+            # 2. Relaunch: the claim was the runtime's, so nothing is said twice.
+            assert self.app is not None
+            self.app.terminate()
+            self.app.wait(timeout=10)
+            relaunch = len(self.states())
+            self.start_app()
+            self.wait(lambda: any(self.feed_token(s).startswith("1/1")
+                                  for s in self.states()[relaunch:]), 30,
+                      "the relaunched app to show the badge")
+            time.sleep(5)                       # two polls
+            assert self.spoken_since(relaunch) == 0, "the update was said again after relaunch"
+
+            # 3. An approval is not urgent: it counts and stays silent.
+            time.sleep(1.1)                     # timestamps have one second resolution
+            events["reviews"].append(approval(1, "alice"))
+            fixture.write_text(json.dumps(events))
+            self.badge(2, 1, "the approval")
+            time.sleep(3)
+            assert self.spoken_since(relaunch) == 0, "an approval interrupted under Urgent only"
+
+            # 4. A timed quiet: even a failure waits, and stays silent after the quiet ends.
+            self.ctl("attention", "3600")
+            self.wait(lambda: self.feed()["attention"]["effective"] == "quiet", 10,
+                      "the timed quiet")
+            events["check_runs"].append(failed_check(2, "lint"))
+            fixture.write_text(json.dumps(events))
+            self.badge(3, 2, "the second failure")
+            self.ctl("attention", "urgent")     # choosing a mode ends the quiet
+            self.wait(lambda: self.feed()["attention"]["effective"] == "urgent", 10,
+                      "the quiet to end")
+            time.sleep(3)
+            assert self.spoken_since(relaunch) == 0, "an update from the quiet was said"
+            assert not any(i["interrupt"] for i in self.feed()["items"])
+
+            # 5. The list, then read: only here, where Stark is.
+            self.ctl("updates", "open")
+            self.wait(lambda: " uview=true " in self.last_state(), 5, "the list of updates")
+            time.sleep(0.5)
+            self.ctl("snapshot", str(self.shots / "updates-list.png"))
+            self.pause("The list shows three updates, newest first, two marked urgent. Confirm.")
+            self.ctl("ack")
+            self.badge(0, 0, "everything read")
+            self.ctl("updates", "close")
+            assert len(self.rows()) == rows, "an update entered the conversation"
+        finally:
+            fixture.write_text("{}")
+            subprocess.run([*stark, "unwatch", pr], cwd=ROOT, capture_output=True,
+                           timeout=30, check=False)
+            if was_muted:
+                self.ctl("mute", "on")
+        return ("failed check said once on mac (" + ended + "); silent after relaunch, for an "
+                "approval, and under a timed quiet; 3 updates listed and read; "
+                "0 rows added to the conversation")
+
     # ------------------------------------------------------------------ run
     def run(self) -> int:
         if self.dir.exists() and self.args.fresh:
@@ -346,6 +468,9 @@ class Demo:
                      ("8 memory: save, recall, restart, forget", self.s9_memory)]
             if self.args.sprites:
                 steps.append(("9 sprite animations and scales", self.s8_gallery))
+            updates = ("10 updates: said once, quiet respected, listed and read",
+                       self.s10_updates)
+            steps = [steps[0], updates] if self.args.only == "updates" else [*steps, updates]
             for name, fn in steps:
                 self.check(name, fn)
         finally:
@@ -366,6 +491,20 @@ class Demo:
                   "`shots/`.")]
         (self.dir / "acceptance.md").write_text("\n".join(lines) + "\n")
         print(f"\nreport: {self.dir / 'acceptance.md'}")
+
+
+def stamp() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def failed_check(n: int, name: str) -> dict:
+    return {"id": n, "name": name, "status": "completed", "conclusion": "failure",
+            "completed_at": stamp(), "html_url": f"https://github.test/ci/{n}"}
+
+
+def approval(n: int, login: str) -> dict:
+    return {"id": n, "state": "APPROVED", "user": {"login": login, "type": "User"},
+            "body": "", "submitted_at": stamp()}
 
 
 def clean_env() -> dict[str, str]:
@@ -399,6 +538,8 @@ def main() -> int:
     ap.add_argument("--keep", action="store_true", help="leave the daemon and app running")
     ap.add_argument("--no-sprites", dest="sprites", action="store_false",
                     help="the app draws the vector avatar; skip animation checks")
+    ap.add_argument("--only", choices=["updates"], default=None,
+                    help="run the launch and this one step")
     return Demo(ap.parse_args()).run()
 
 
