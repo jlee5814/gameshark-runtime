@@ -165,23 +165,21 @@ class AgentSupervisor:
             raise Draining(f"not starting inference while {self.lifecycle.phase.value}")
 
     def _emit_for(self, adapter_name: str):
-        """Return a gated emit_effect bound to one adapter.
+        """Return the journal path for one adapter's effects.
 
-        Authorization is checked against durable grants at dispatch time, so a mid
-        session or pre restart revocation is honored.
+        The grant read is bound to adapter_name, the adapter that owns this emit.
+        A name on the effect does not select a different adapter's grant. The read
+        is in the same transaction as a dead letter, so a revoked capability is
+        recorded and not sent.
         """
         assert self.journal is not None
 
         def emit(eff: Effect) -> str:
-            if not self.grants.effective(adapter_name, eff.required_cap):
-                raise PermissionError(
-                    f"{adapter_name} not authorized for {eff.required_cap}"
-                )
             # R5: an effect built from model output cites its call, which must have committed.
             call_id = eff.intent.get("call_id")
             if call_id is not None and not self.inference.is_done(call_id):
                 raise UncommittedOutput(f"effect {eff.key} cites uncommitted call {call_id}")
-            return self.journal.perform_once(eff)
+            return self.journal.perform_once(eff, adapter=adapter_name)
 
         return emit
 
@@ -268,6 +266,11 @@ class AgentSupervisor:
     def revoke(self, adapter: str, cap: str) -> None:
         """Durably revoke a capability. It stays revoked across restarts."""
         self.grants.revoke(adapter, cap)
+
+    def grant(self, adapter: str, cap: str) -> None:
+        """Restore one capability. Restart does not do this; a dead letter stays dead
+        until the operator also resolves it with --retry."""
+        self.grants.grant(adapter, cap)
 
     # ------------------------------------------------------------------ routing
     def resolve_effect(self, key: str, choice: str, note: str | None = None) -> str:
@@ -436,14 +439,10 @@ class AgentSupervisor:
                 continue
             adapter = self.registry.get(intent["adapter"])
             eff: Effect = adapter.build_effect(intent)
-            if not self.grants.effective(intent["adapter"], eff.required_cap):
-                # The same check as a live emit. A revoked capability must not be widened
-                # by recovery, including an operator --retry that only armed the row.
-                # The effect stays pending for the day the grant returns.
-                outcomes.append(f"{row['key']}:unauthorized")
-                continue
             try:
-                external_id = self.journal.reconcile(eff)
+                # The durable intent names the adapter, not whatever build_effect writes
+                # onto the effect object.
+                external_id = self.journal.reconcile(eff, adapter=intent["adapter"])
             except DeadLetterEffect:
                 outcomes.append(f"{row['key']}:dead_letter")
                 continue

@@ -66,10 +66,11 @@ class EffectRefused(EffectUnavailable):
 
 
 class DeadLetterEffect(Exception):
-    """The destination refused the effect; it will not be retried until an operator resolves it.
+    """The effect will not be retried until an operator resolves it.
 
-    The effect row is already dead_letter. The inbox escalates the event the way it does for
-    a block, so recovery does not dispatch it again.
+    Either the destination refused it, or its required grant was revoked. The effect row
+    is already dead_letter. The inbox escalates the event the way it does for a block, so
+    recovery does not dispatch it again. A revocation raises this before any external call.
     """
 
 

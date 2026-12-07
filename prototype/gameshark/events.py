@@ -196,9 +196,9 @@ class EventRouter:
             try:
                 outcomes.append(self._handle(event))
             except PermissionError:
-                # Its capability was revoked after it was accepted: refused, not dropped,
-                # not executed. It stays pending for the day the grant returns, and one
-                # refused event must not keep the owner from recovering everything else.
+                # This process does not host the adapter. The event stays pending for a
+                # process that does. A revoked capability does not arrive here: the journal
+                # dead-letters it and the handler raises DeadLetterEffect.
                 outcomes.append("refused")
         return outcomes
 

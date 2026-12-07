@@ -210,8 +210,8 @@ def test_authorization_revocation_survives_restart(make_supervisor, paths):
     sup1.close()
 
     sup2 = make_supervisor()                           # restart re-registers adapters
-    with pytest.raises(PermissionError):
-        sup2.submit(pr_event())                        # refused: cap stays revoked
+    assert sup2.submit(pr_event()) == "escalated"     # dead letter: cap stays revoked
+    assert sup2.effect_status(PR_OP) == "dead_letter"
     assert github_remote(paths).comment_count(PR_OP) == 0
     assert not sup2.grants.effective("pr", "pr.comment")
     sup2.close()
@@ -220,14 +220,15 @@ def test_authorization_revocation_survives_restart(make_supervisor, paths):
 def test_event_refused_after_revocation_does_not_break_restart(make_supervisor, paths):
     sup1 = make_supervisor()
     sup1.revoke("pr", "pr.comment")
-    with pytest.raises(PermissionError):
-        sup1.submit(pr_event())                        # accepted durably, then refused
-    assert sup1.router.status(pr_event()["event_id"]) == "pending"
+    assert sup1.submit(pr_event()) == "escalated"
+    assert sup1.effect_status(PR_OP) == "dead_letter"
+    assert sup1.router.status(pr_event()["event_id"]) == "dead"
     sup1.close()
 
     sup2 = make_supervisor()                           # used to raise PermissionError here
-    assert sup2.router.status(pr_event()["event_id"]) == "pending"   # refused, not dropped
-    assert github_remote(paths).comment_count(PR_OP) == 0             # and not executed
+    assert sup2.effect_status(PR_OP) == "dead_letter"
+    assert sup2.router.status(pr_event()["event_id"]) == "dead"
+    assert github_remote(paths).comment_count(PR_OP) == 0             # not executed
     sup2.submit(game_event(turn=3))                    # every other duty recovered
     assert game_remote(paths).move_count(game_op(turn=3)) == 1
     sup2.close()

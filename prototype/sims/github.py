@@ -144,8 +144,6 @@ class PrAdapter:
 
     def on_event(self, event: dict) -> None:
         assert self.ctx is not None
-        if "pr.comment" not in self.ctx.caps:
-            raise PermissionError("pr adapter lacks pr.comment")
         p = event["payload"]
         repo, pr, trigger = p["repo"], int(p["pr"]), p["trigger"]
         rid = f"pr:{repo}:{pr}"

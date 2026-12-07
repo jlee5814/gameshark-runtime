@@ -90,8 +90,8 @@ def test_i6_authorization_durable(make_supervisor, paths):
     sup1.revoke("pr", "pr.comment")
     sup1.close()
     sup2 = make_supervisor()
-    with pytest.raises(PermissionError):
-        sup2.submit(pr_event())
+    assert sup2.submit(pr_event()) == "escalated"
+    assert sup2.effect_status(PR_OP) == "dead_letter"
     assert github_remote(paths).comment_count(PR_OP) == 0
     assert not sup2.grants.effective("pr", "pr.comment")
     sup2.close()

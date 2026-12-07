@@ -443,16 +443,17 @@ def test_a_receiver_that_ignores_the_fence_cannot_stop_a_stale_owner(paths, cloc
 def test_a_revoked_grant_sends_nothing_and_survives_restart(paths, clock, fx):
     sup1 = boot(paths, fx, BOTH, clock=clock)
     sup1.revoke("webhook", "webhook.deliver")
-    with pytest.raises(PermissionError):
-        sup1.submit(EVENT)
+    assert sup1.submit(EVENT) == "escalated"
+    assert sup1.effect_status(KEY) == "dead_letter"
+    assert sup1.router.status(EVENT["event_id"]) == "dead"
+    assert fx.requests == []
     sup1.close()
 
-    # The refused event was already accepted. Restart must not raise on it (it used to),
-    # must not execute it, and must not drop it.
+    # Restart must not raise, must not execute the dead letter, and must not drop it.
     sup2 = boot(paths, fx, BOTH, clock=clock, game=True)
-    assert sup2.recover()["replayed_events"] == ["refused"]
-    assert fx.requests == [] and sup2.effect_status(KEY) is None
-    assert sup2.router.status(EVENT["event_id"]) == "pending"
+    assert sup2.recover()["replayed_events"] == []
+    assert fx.requests == [] and sup2.effect_status(KEY) == "dead_letter"
+    assert sup2.router.status(EVENT["event_id"]) == "dead"
     assert not sup2.grants.effective("webhook", "webhook.deliver")
     assert sup2.submit(game_event()) == "acked"              # the rest of Stark recovered
     sup2.close()

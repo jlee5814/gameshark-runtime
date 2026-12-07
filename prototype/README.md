@@ -97,19 +97,44 @@ Effect (journal row):
 (none) --intent--> pending --outcome--> done
 pending --probe UNKNOWN--> blocked
 pending --definitive refusal, or N consecutive refusals--> dead_letter
+pending --required grant revoked--> dead_letter          (no probe, no send)
+(none) --inbox event whose required grant is revoked--> dead_letter
 blocked | dead_letter --resolve --landed--> done         (no external call)
 blocked | dead_letter --resolve --retry--> pending       (the next reconcile dispatches)
 blocked | dead_letter --resolve --abandon--> abandoned   (never dispatched)
 ```
 
 N defaults to 3 (`AgentSupervisor(refusal_limit=...)`). A definitive refusal dead-letters
-on the first rejection. `--retry` only arms the row: the same operation key is dispatched
-later by the checkpoint-before-effect path, and the destination's dedup still applies.
-The inbox event stays dead across `--retry`, so a process that does not host the adapter
-cannot replay it; the owner that does hosts it reconciles the pending row. That dispatch
-checks the durable grant first. A revoked capability leaves the row pending and sends
-nothing. `--landed` and `--abandon` send nothing. A duty the effect owns ends with it
-(`done`). The intent says so with `closes_responsibility`, and an older intent that
+on the first rejection. A revoked required grant uses the same `dead_letter` row, so
+`stark effects list` and `stark effects resolve` are the operator surface. There is no
+second queue. The journal reads `grants` for the adapter the supervisor is
+dispatching: the one that owns the emit, or, on recovery, the adapter named by the
+durable intent. A name on the effect object does not select another adapter's grant.
+That read shares the fenced transaction that inserts or updates the row. The
+transaction does not probe and does not send. `refusal_count` is
+not incremented. The inbox event moves from `pending` to `dead` in that same transaction,
+and the duty the effect owns is blocked.
+
+A grant that is already restored when that transaction reads is effective: the row is
+not dead-lettered, and a pending effect is dispatched. The in-memory capability set from
+startup is not the authority. A grant restored after the commit does not reopen the row
+and does not send. `Supervisor.grant` is that restore. Restart calls `ensure_granted`,
+which does not undo a revocation.
+
+The read is the last local gate. A revocation that commits only after a read that found
+the grant effective is not pulled back from the call that read already authorized. A
+revocation dead letter also does not probe, so a delivery that landed before the revoke
+and was not yet journaled done stays unadopted until the operator re-grants and
+`--retry`s. That path probes before it sends, and the destination's dedup still applies.
+
+`--retry` only arms the row: the same operation key is dispatched later by the
+checkpoint-before-effect path. The inbox event stays dead across `--retry`, so a process
+that does not host the adapter cannot replay it; the owner that does hosts it reconciles
+the pending row. That dispatch reads the grant again, in the transaction that would
+dead-letter. If the grant is still revoked, the row returns to `dead_letter` and nothing
+is sent. If it was restored, the row is delivered once. `--landed` and `--abandon` send
+nothing. A duty the effect owns ends with it (`done`). The intent says so with
+`closes_responsibility`, and an older intent that
 omits the flag still owns a one-shot duty (`pr-review`, `webhook-delivery`, `assistant`).
 A recurring duty does not end. If that duty was blocked on this effect and no other
 blocked effect names it, the resolution returns the duty to `active`. An older intent
@@ -166,7 +191,15 @@ supervisor1        effect journal        GitHub (remote)        supervisor2 (res
 | SIGKILL after retry, before dispatch; restart dispatches once | `test_sigkill_after_retry_dispatches_exactly_once` |
 | a legacy blocked effect still clears its duty and its dead inbox event | `test_a_legacy_blocked_effect_still_clears_its_escalation`, `test_a_legacy_retry_still_closes_the_duty_when_it_lands` |
 | a legacy recurring duty is not ended by resolving one effect | `test_resolving_a_legacy_recurring_duty_does_not_end_it` |
-| a revoked grant is not widened by recovery dispatch of a retry | `test_retry_after_a_revoked_grant_does_not_dispatch` |
+| a retry while the grant is still revoked dead-letters and does not dispatch | `test_retry_after_a_revoked_grant_does_not_dispatch` |
+| revoked inbox event and pending effect become dead_letter | `test_revoked_inbox_event_and_pending_effect_dead_letter` |
+| a revoked row is never dispatched | `test_a_revoked_row_is_never_dispatched` |
+| a revoked emitter cannot borrow another adapter's grant | `test_a_revoked_emitter_cannot_borrow_another_adapters_grant` |
+| re-grant then --retry lands once; --landed and --abandon send nothing | `test_regrant_then_retry_dispatches_once` |
+| restore before the revocation check dispatches once; restore after does not | `test_restore_before_the_revocation_check_dispatches_once` |
+| stale generation commits nothing for a revoked effect | `test_stale_generation_commits_nothing_for_a_revoked_effect` |
+| SIGKILL between revoke detection and the dead-letter commit | `test_sigkill_between_revoke_detection_and_commit` |
+| SIGKILL after re-grant and --retry, before dispatch; restart dispatches once | `test_sigkill_after_regrant_and_retry_dispatches_once` |
 
 ## Acceptance criteria to test
 
@@ -205,9 +238,9 @@ the property does not hold.
   loopback fixtures and, apart from the wire level tests that run on real time, no clock
   beyond an injectable one. v0.2 adds an opt in live GitHub transport; v0.3 adds model
   calls, whose control path stays deterministic.
-- An unauthorized event stays pending (refused, not dropped, not executed), and recovery
-  continues past it. That inbox case has no dead letter. A destination that refuses an
-  effect does, and an operator resolves a blocked or dead-lettered effect with
+- A `github.read` revocation pauses the monitor: polling stops and the responsibility
+  stays active. It is not an effect dead letter. An effect whose own required grant is
+  revoked does dead-letter, and the operator resolves that row with
   `stark effects resolve`.
 - A transient destination failure (connection never opened, timeout, reset, 408, 425,
   429, 5xx) retries and never dead-letters, however long it lasts. An ambiguous probe

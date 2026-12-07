@@ -18,6 +18,11 @@ A destination rejection is EffectRefused. A definitive rejection, or N consecuti
 rejections, moves the row to dead_letter. A transient EffectUnavailable resets that
 streak and leaves the row pending. N defaults to DEFAULT_REFUSAL_LIMIT.
 
+A revoked required grant takes the same dead_letter state and is not a destination
+answer. The grants row is read in the same fenced transaction that writes the dead
+letter, and that path does not probe or dispatch. A grant that is effective at the
+read may be dispatched. A grant restored after the dead letter does not reopen it.
+
 An operator resolves a blocked or dead-lettered row with landed, retry, or abandon.
 The choice, the lease owner, the time, and the note commit in the same fenced
 transaction as the state change. Repeating that choice is a no-op. A different choice
@@ -164,8 +169,12 @@ class EffectJournal:
                 self._ack_inbox(intent)
                 self._responsibility(intent, "done", "done", now)
 
-    def perform_once(self, eff: Effect) -> str:
-        """Perform a consequential effect at most once in observable consequence."""
+    def perform_once(self, eff: Effect, *, adapter: str) -> str:
+        """Perform a consequential effect at most once in observable consequence.
+
+        adapter is the supervisor's adapter, the one that owns this emit. The grant
+        check uses that name. A name carried on the effect does not choose the grant.
+        """
         self._crash("A_before_intent")
 
         prior = self._get(eff.key)
@@ -180,18 +189,23 @@ class EffectJournal:
                 # Reconcile already tried this recovery. Do not send, and do not count again.
                 raise EffectUnavailable(f"effect {eff.key} already attempted this recovery")
 
-        # Checkpoint intent before any external action (I3).
+        self._refuse_if_revoked(eff, adapter)
+        # Checkpoint intent before any external action (I3). A revoked grant never
+        # reaches this write: it is already dead_letter.
         self._write(eff.key, "pending", eff.intent, None)
         self._crash("B_after_intent")
 
-        external_id = self._reconcile_or_dispatch(eff)
+        external_id = self._reconcile_or_dispatch(eff, adapter)
 
         # Checkpoint outcome (I4, I7).
         self._write(eff.key, "done", eff.intent, external_id)
         self._crash("D_after_done")
         return external_id
 
-    def _reconcile_or_dispatch(self, eff: Effect) -> str:
+    def _reconcile_or_dispatch(self, eff: Effect, adapter: str) -> str:
+        # The grant is read again here, after the pending checkpoint, so a revoke that
+        # committed in between is still not sent. adapter is the supervisor's adapter.
+        self._refuse_if_revoked(eff, adapter)
         try:
             result = eff.probe()
         except EffectUnavailable:
@@ -205,7 +219,9 @@ class EffectJournal:
             self._write(eff.key, "blocked", eff.intent, None)
             raise AmbiguousEffect(f"effect {eff.key} unreconcilable; blocked for escalation")
         # ABSENT: dispatch under the current fence; destination idempotency makes a
-        # duplicate dispatch a no op.
+        # duplicate dispatch a no op. One more read so a revoke after the probe is
+        # not followed by a send.
+        self._refuse_if_revoked(eff, adapter)
         try:
             external_id = eff.do(self.generation)
         except AmbiguousEffect:
@@ -333,32 +349,90 @@ class EffectJournal:
         )
 
     def _ack_inbox(self, intent: dict) -> None:
-        """Mark the escalated inbox event acked. Call inside the open write transaction.
+        """Mark the escalated inbox event acked. Call inside the open write transaction."""
+        self._touch_inbox(intent, "acked", "dead")
 
-        A current intent stores the event id. An older one does not: the dead event of
-        this adapter whose payload is carried on the intent is the same escalation.
+    def _touch_inbox(self, intent: dict, new_status: str, old_status: str) -> None:
+        """Move matching inbox rows from old_status to new_status. Inside the open txn.
+
+        A current intent stores the event id. An older one does not: the event of this
+        adapter, in old_status, whose payload is carried on the intent, is the same one.
         """
         event_id = intent.get("inbox_event_id")
         if event_id:
             self.conn.execute(
-                "UPDATE events SET status='acked' WHERE event_id=? AND status='dead'",
-                (event_id,),
+                "UPDATE events SET status=? WHERE event_id=? AND status=?",
+                (new_status, event_id, old_status),
             )
             return
         adapter = intent.get("adapter")
         if not adapter:
             return
         rows = self.conn.execute(
-            "SELECT event_id, payload FROM events WHERE adapter=? AND status='dead'",
-            (adapter,),
+            "SELECT event_id, payload FROM events WHERE adapter=? AND status=?",
+            (adapter, old_status),
         ).fetchall()
         for row in rows:
             payload = json.loads(row["payload"])
             if payload and all(intent.get(k) == v for k, v in payload.items()):
                 self.conn.execute(
-                    "UPDATE events SET status='acked' WHERE event_id=? AND status='dead'",
-                    (row["event_id"],),
+                    "UPDATE events SET status=? WHERE event_id=? AND status=?",
+                    (new_status, row["event_id"], old_status),
                 )
+
+    def _refuse_if_revoked(self, eff: Effect, adapter: str) -> None:
+        """Dead-letter and raise when adapter's durable grant is not effective.
+
+        One fenced transaction reads that adapter's grant and, only when it is revoked
+        or absent, writes dead_letter. The effect's own adapter field is not the grant
+        key. A grant restored before this read is left alone and the caller may dispatch.
+        A grant restored after the commit does not reopen the row. No probe and no
+        delivery. V_mid_revoke fires after that read and before the write, so a kill
+        there commits nothing.
+        """
+        if self._dead_letter_if_revoked(eff, adapter):
+            raise DeadLetterEffect(
+                f"effect {eff.key} not sent; {adapter} {eff.required_cap} is revoked"
+            )
+
+    def _dead_letter_if_revoked(self, eff: Effect, adapter: str) -> bool:
+        """Return True when the row is dead_letter because adapter's grant is not effective."""
+        now = self.clock.now()
+        with write_txn(self.conn):
+            self.lease.guard_in_txn(self.generation)
+            grant = self.conn.execute(
+                "SELECT granted FROM grants WHERE agent_id=? AND adapter=? AND cap=?",
+                (self.agent_id, adapter, eff.required_cap),
+            ).fetchone()
+            if grant is not None and int(grant["granted"]) == 1:
+                return False
+            row = self.conn.execute(
+                "SELECT status, intent FROM effects WHERE key=?", (eff.key,)
+            ).fetchone()
+            if row is not None and row["status"] != "pending":
+                # done, blocked, dead_letter, abandoned: nothing to send.
+                return True
+            # The grant read above is the detection. The write below is the state change.
+            # V_mid_revoke is between them, so a kill commits neither the row nor the event.
+            self._crash("V_mid_revoke")
+            if row is None:
+                self.conn.execute(
+                    "INSERT INTO effects(key, agent_id, generation, status, external_id, "
+                    "intent, created, updated) VALUES(?,?,?,?,?,?,?,?)",
+                    (eff.key, self.agent_id, self.generation, "dead_letter", None,
+                     json.dumps(eff.intent), now, now),
+                )
+                intent = eff.intent
+            else:
+                self.conn.execute(
+                    "UPDATE effects SET status='dead_letter', generation=?, updated=? "
+                    "WHERE key=? AND status='pending'",
+                    (self.generation, now, eff.key),
+                )
+                intent = json.loads(row["intent"])
+            self._responsibility(intent, "blocked", "dead_letter", now)
+            self._touch_inbox(intent, "dead", "pending")
+        return True
 
     def resolve(self, key: str, choice: str, who: str, note: str | None = None) -> str:
         """Apply one operator resolution. Return 'applied' or 'noop'.
@@ -408,9 +482,10 @@ class EffectJournal:
         self._crash("R_after_resolve")
         return "applied"
 
-    def reconcile(self, eff: Effect) -> str | None:
+    def reconcile(self, eff: Effect, *, adapter: str) -> str | None:
         """Drive one pending effect to a terminal state on recovery.
 
+        adapter is the adapter named by the durable intent, the one this process loaded.
         Returns the external id if completed, or None if it blocked.
         """
         row = self._get(eff.key)
@@ -419,7 +494,7 @@ class EffectJournal:
         if row["status"] in ("blocked", "dead_letter", "abandoned"):
             return None
         try:
-            external_id = self._reconcile_or_dispatch(eff)
+            external_id = self._reconcile_or_dispatch(eff, adapter)
         except AmbiguousEffect:
             return None
         self._write(eff.key, "done", eff.intent, external_id)
