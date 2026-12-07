@@ -9,3 +9,4 @@ __pycache__/
 
 # Ad hoc live smoke output; curated results are committed by name
 live/results/run-*/
+dist/

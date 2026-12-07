@@ -34,7 +34,7 @@ from gameshark.authz import GrantStore
 from gameshark.clock import Clock
 from gameshark.conversation import SurfaceConversation
 from gameshark.effects import Effect, EffectJournal
-from gameshark.errors import CrashInjected, Draining, UncommittedOutput
+from gameshark.errors import CrashInjected, Draining, EffectUnavailable, UncommittedOutput
 from gameshark.events import Deferred, EventRouter
 from gameshark.identity import Identity, load_or_create_identity
 from gameshark.inference.executor import InferenceExecutor, InferenceTask
@@ -402,7 +402,13 @@ class AgentSupervisor:
             intent = json.loads(row["intent"])
             adapter = self.registry.get(intent["adapter"])
             eff: Effect = adapter.build_effect(intent)
-            external_id = self.journal.reconcile(eff)
+            try:
+                external_id = self.journal.reconcile(eff)
+            except EffectUnavailable:
+                # The destination is down. Guess nothing and block nothing: the effect
+                # stays pending and its replayed event retries once the destination answers.
+                outcomes.append(f"{row['key']}:unavailable")
+                continue
             rid = intent.get("responsibility_id")
             if external_id is None:
                 # Blocked and unreconcilable: escalate the owning responsibility now.

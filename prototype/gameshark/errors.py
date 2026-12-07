@@ -35,6 +35,21 @@ class BlockedEffect(Exception):
     """A previously blocked effect was retried without explicit resolution."""
 
 
+class EffectUnavailable(Exception):
+    """The destination could not be reached to dispatch or to confirm an effect.
+
+    Retryable, and nothing is assumed: the effect stays pending, its event stays
+    unacknowledged, and the next attempt probes before it dispatches. This is not
+    AmbiguousEffect, which is terminal: there the destination cannot confirm at all,
+    here it only cannot confirm now. retry_after is the least delay before the owning
+    event is handed back.
+    """
+
+    def __init__(self, message: str, retry_after: float = 5.0) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 class StaleFenceRejected(Exception):
     """The destination rejected a write carrying a fence older than one it already accepted.
 

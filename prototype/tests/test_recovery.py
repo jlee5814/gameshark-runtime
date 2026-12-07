@@ -217,6 +217,22 @@ def test_authorization_revocation_survives_restart(make_supervisor, paths):
     sup2.close()
 
 
+def test_event_refused_after_revocation_does_not_break_restart(make_supervisor, paths):
+    sup1 = make_supervisor()
+    sup1.revoke("pr", "pr.comment")
+    with pytest.raises(PermissionError):
+        sup1.submit(pr_event())                        # accepted durably, then refused
+    assert sup1.router.status(pr_event()["event_id"]) == "pending"
+    sup1.close()
+
+    sup2 = make_supervisor()                           # used to raise PermissionError here
+    assert sup2.router.status(pr_event()["event_id"]) == "pending"   # refused, not dropped
+    assert github_remote(paths).comment_count(PR_OP) == 0             # and not executed
+    sup2.submit(game_event(turn=3))                    # every other duty recovered
+    assert game_remote(paths).move_count(game_op(turn=3)) == 1
+    sup2.close()
+
+
 # ----------------------------------------------------------------- real subprocess kill
 def test_real_subprocess_kill_then_recover(make_supervisor, paths, tmp_path):
     uuid_out = tmp_path / "worker_uuid.txt"

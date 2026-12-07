@@ -1,11 +1,16 @@
 [project]
 name = "gameshark-runtime"
-version = "0.2.0"
-description = "Clean room persistent agent runtime prototype: durable identity, fenced ownership, crash recovery"
+version = "0.4.0"
+description = "Clean room persistent agent runtime: durable identity, fenced ownership, crash recovery, a journaled inference router, and a fenced presence handoff"
+readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "cryptography==46.0.3",
 ]
+
+[project.scripts]
+# `stark watch`, `stark run`, `stark feed`, `stark doctor`; `python stark.py` still works.
+stark = "stark:main"
 
 [dependency-groups]
 dev = ["pytest>=8.0", "ruff>=0.6"]
@@ -27,5 +32,11 @@ ignore = ["BLE001"]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+# The CLI (stark.py) and its feed renderer (companion.py) are top level modules beside
+# the two packages. An editable install must put this directory on the path and copy
+# nothing: a copied stark.py in site-packages would shadow the file being edited.
+[tool.hatch.build]
+dev-mode-dirs = ["."]
+
 [tool.hatch.build.targets.wheel]
-packages = ["gameshark", "sims"]
+only-include = ["gameshark", "sims", "stark.py", "companion.py"]
