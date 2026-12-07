@@ -260,6 +260,9 @@ public struct Snapshot: Decodable, Equatable, Sendable {
     public var memory: MemorySummary?
     /// What Stark wears; absent before Phase 4.4B, which draws the standard sprite.
     public var loadout: LoadoutState?
+    /// Pending system notices for this surface; absent before notices, empty when another
+    /// surface holds presence.
+    public var notices: [SystemNotice]?
 }
 
 struct ReadyOutResult: Decodable {
@@ -295,6 +298,15 @@ struct RetryResult: Decodable {
     var seq: Int
     var retry: Int
     var replayed: Bool
+}
+
+struct NoticeAck: Decodable {
+    var noticeId: String
+    var replayed: Bool
+}
+
+struct NoticesPayload: Decodable {
+    var notices: [SystemNotice]
 }
 
 struct SendResult: Decodable {

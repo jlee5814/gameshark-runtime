@@ -54,7 +54,8 @@ final class StarkModel {
         voice = SpeechCoordinator(engine: AVSpeechEngine(trace: SpeechLog.trace),
                                   store: DefaultsSpeechStore(), trace: SpeechLog.trace)
         let relay = Relay()
-        client = GatewayClient(config: config, onChange: { s in relay.forward(s) })
+        client = GatewayClient(config: config, onChange: { s in relay.forward(s) },
+                               poster: UserNoticePoster())
         relay.model = self
         let box = draftBox
         client.setDraftProvider { box.get() }

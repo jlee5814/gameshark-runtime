@@ -318,6 +318,22 @@ CREATE TABLE IF NOT EXISTS loadout_ops (
     created          REAL NOT NULL,
     PRIMARY KEY (agent_id, op_id)
 );
+
+-- System notices: one OS notification owed for a committed feed row or reply.
+-- Inserted in the same transaction as that event. pending until the surface that
+-- holds presence acks; done is the authorization to post, and it is not offered again.
+CREATE TABLE IF NOT EXISTS system_notices (
+    id            TEXT PRIMARY KEY,        -- feed:<op_key> or reply:<conversation>:<seq>
+    agent_id      TEXT NOT NULL,
+    kind          TEXT NOT NULL,           -- feed | reply
+    title         TEXT NOT NULL,
+    body          TEXT NOT NULL,
+    created       REAL NOT NULL,
+    status        TEXT NOT NULL,           -- pending | done
+    acked_surface TEXT,
+    acked_gen     INTEGER,
+    acked_at      REAL
+);
 """
 
 # Columns added after a table first shipped. Applied idempotently so a v0.1 or early v0.2

@@ -57,7 +57,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from companion import Companion, macos_banner, render
+from companion import Companion, render
 from gameshark.errors import LeaseDenied
 from gameshark.store import connect
 from gameshark.worker import (
@@ -352,8 +352,6 @@ def cmd_run(args) -> int:
 
     def on_new(note: dict) -> None:
         log(f"[{note['kind']}] {note['repo']}#{note['pr']} {note['summary']}")
-        if args.notify:
-            macos_banner(note)
 
     try:
         lock = InstanceLock(args.db).acquire()
@@ -725,7 +723,9 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("unwatch", "resume"):
         sub.add_parser(name).add_argument("target")
     r = sub.add_parser("run", help="serve responsibilities until stopped")
-    r.add_argument("--notify", action="store_true", help="macOS banners for new updates")
+    r.add_argument("--notify", action="store_true",
+                   help="accepted for compatibility; the surface holding Stark posts the "
+                        "system notification")
     r.add_argument("--drain-deadline", type=float, default=10.0,
                    help="seconds in flight work may finish after SIGTERM before cancellation")
     r.add_argument("--no-gateway", dest="gateway", action="store_false",

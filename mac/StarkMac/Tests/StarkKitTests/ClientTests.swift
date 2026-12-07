@@ -85,6 +85,13 @@ final class FakeRuntime: @unchecked Sendable {
     var loadout: [String: Any]?
     var loadoutRequests: [[String: Any]] = []
     var loadoutErrorOnce: String?
+    /// System notices the snapshot offers while this runtime's holder is mac.
+    var notices: [[String: Any]] = []
+    /// Notice ids already acked. A second ack is replayed and must not post again.
+    var ackedNotices: Set<String> = []
+    var noticeAcks: [String] = []
+    /// When set, notify_ack is refused and nothing is marked done.
+    var staleNotices = false
 
     /// The open jack resolves (acked by its target, or reverted) and presence moves to
     /// holder; the push tells every connection the jack closed.
@@ -148,7 +155,8 @@ final class FakeRuntime: @unchecked Sendable {
                 "features": (memoryFeature ? ["memory"] : []) + (loadoutFeature ? ["loadout"] : []),
                 "memory": ["count": memories.count, "inject": true],
                 "loadout": loadout.map { $0 as Any } ?? NSNull(),
-                "draft": draft.map { $0 as Any } ?? NSNull()]])
+                "draft": draft.map { $0 as Any } ?? NSNull(),
+                "notices": surface == "mac" ? notices : []]])
         case "sync":
             let after = msg["after_seq"] as? Int ?? -1
             t.push(["type": "result", "id": id, "data": [
@@ -292,6 +300,16 @@ final class FakeRuntime: @unchecked Sendable {
             row["effective"] = pin ?? row["inferred"]!
             loadout = row
             t.push(["type": "result", "id": id, "data": ["loadout": row, "replayed": false]])
+        case "notify_ack":
+            let nid = msg["notice_id"] as? String ?? ""
+            noticeAcks.append(nid)
+            if staleNotices || msg["presence_gen"] as? Int != generation || surface != "mac" {
+                t.push(["type": "error", "id": id, "code": "stale_presence", "message": "stale"])
+                return
+            }
+            let replayed = ackedNotices.contains(nid)
+            ackedNotices.insert(nid)
+            t.push(["type": "result", "id": id, "data": ["notice_id": nid, "replayed": replayed]])
         default:
             t.push(["type": "error", "id": id, "code": "unknown_command", "message": type])
         }
@@ -487,10 +505,10 @@ func eventually(_ timeout: TimeInterval = 5, _ cond: () -> Bool) -> Bool {
 }
 
 @Suite(.serialized) struct ClientTests {
-    func client(_ rt: FakeRuntime) throws -> GatewayClient {
+    func client(_ rt: FakeRuntime, poster: (any NoticePosting)? = nil) throws -> GatewayClient {
         let cfg = ClientConfig(socketPath: "/fake", tokenURL: try tokenFile(),
                                backoff: Backoff(base: 0.01, cap: 0.05, jitter: 0))
-        return GatewayClient(config: cfg, makeTransport: { _ in rt.connect() })
+        return GatewayClient(config: cfg, makeTransport: { _ in rt.connect() }, poster: poster)
     }
 
     @Test func jackHereOpensTheHandoffThenAcksAsTarget() throws {
@@ -1210,4 +1228,62 @@ extension ClientTests {
         #expect(c.state.identity == nil)
         #expect(rt.lock.withLock { rt.received.isEmpty })  // no snapshot, no sync
     }
+
+    @Test func aFreshAckPostsOnceAndAReplayAfterReconnectDoesNot() throws {
+        let rt = FakeRuntime()
+        let id = "reply:stark:main:2"
+        rt.notices = [["id": id, "kind": "reply", "title": "Stark", "body": "hello"]]
+        let poster = RecordingPoster()
+        let c = try client(rt, poster: poster)
+        c.start()
+        defer { c.stop() }
+        #expect(eventually { poster.posted == [id] })
+        c.reconnectNow()
+        #expect(eventually {
+            c.state.connection == .live && rt.lock.withLock { rt.noticeAcks.count } >= 2
+        })
+        Thread.sleep(forTimeInterval: 0.1)
+        #expect(poster.posted == [id])
+    }
+
+    @Test func aSurfaceThatDoesNotHoldPresenceDoesNotNotify() throws {
+        let rt = FakeRuntime()
+        rt.surface = "phone"
+        rt.notices = [["id": "feed:1", "kind": "feed", "title": "Stark", "body": "review"]]
+        let poster = RecordingPoster()
+        let c = try client(rt, poster: poster)
+        c.start()
+        defer { c.stop() }
+        #expect(eventually { c.state.connection == .live })
+        rt.lock.withLock {
+            rt.connections[0].push(["type": "event", "kind": "notices", "rev": 4, "data": [
+                "notices": rt.notices]])
+        }
+        Thread.sleep(forTimeInterval: 0.1)
+        #expect(poster.posted.isEmpty)
+        #expect(rt.lock.withLock { rt.noticeAcks.isEmpty })
+    }
+
+    @Test func aStaleAckDoesNotPost() throws {
+        let rt = FakeRuntime()
+        rt.staleNotices = true
+        rt.notices = [["id": "feed:1", "kind": "feed", "title": "Stark", "body": "review"]]
+        let poster = RecordingPoster()
+        let c = try client(rt, poster: poster)
+        c.start()
+        defer { c.stop() }
+        #expect(eventually { rt.lock.withLock { rt.noticeAcks.count } == 1 })
+        Thread.sleep(forTimeInterval: 0.15)
+        #expect(rt.lock.withLock { rt.noticeAcks.count } == 1)
+        #expect(poster.posted.isEmpty)
+    }
+}
+
+final class RecordingPoster: NoticePosting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var ids: [String] = []
+
+    func post(_ notice: SystemNotice) { lock.withLock { ids.append(notice.id) } }
+
+    var posted: [String] { lock.withLock { ids } }
 }

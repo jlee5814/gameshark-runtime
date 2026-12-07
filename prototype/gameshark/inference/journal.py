@@ -189,6 +189,9 @@ class InferenceJournal:
         # Reservations this instance made and has not yet settled. Recovery skips them, so
         # settle_abandoned never charges a call that is still in flight here.
         self._active: dict[tuple[str, int], Capabilities] = {}
+        # Optional, set when presence is on: (conn, conversation_id, seq, text, created),
+        # called inside the commit transaction after the assistant row is inserted.
+        self.record_reply: Callable[..., None] | None = None
 
     # ------------------------------------------------------------------ fenced writes
     def _fenced(self, fn: Callable[[sqlite3.Connection], object]) -> object:
@@ -600,6 +603,9 @@ class InferenceJournal:
                 (DONE, res.provider, result.model, result.instance_ref, int(degraded),
                  result.finish_reason.value, self.generation, now, res.call_id),
             )
+            # Same transaction as the reply, so a committed answer always has its notice.
+            if self.record_reply is not None:
+                self.record_reply(conn, res.conversation_id, res.base_seq, result.text, now)
             return Committed(res.call_id, res.conversation_id, res.base_seq, result.text,
                              result.model, replayed=False, finish_reason=result.finish_reason)
 

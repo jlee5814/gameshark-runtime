@@ -231,6 +231,12 @@ class AgentSupervisor:
             self.surface = SurfaceConversation(self.conn, self.agent_id, self.lease,
                                                self.generation, self.presence, self.clock,
                                                crash=self._maybe_crash)
+            # Replies notify only while a surface can hold presence. The hook runs inside
+            # the commit transaction, so the notice and the assistant row land together.
+            from gameshark.notices import make_reply_recorder
+            from gameshark.stark_chat import CONVERSATION
+
+            self.inference.record_reply = make_reply_recorder(self.agent_id, CONVERSATION)
         self.memory = MemoryStore(self.conn, self.agent_id, self.lease, self.generation,
                                   self.presence, self.grants, self.clock,
                                   crash=self._maybe_crash)

@@ -93,7 +93,9 @@ final class PocketModel {
          monitorsNetwork: Bool = true,
          voice: SpeechCoordinator? = nil,
          listener: (any SpeechInput)? = nil,
-         makeClient: @escaping MakeClient = { GatewayClient(config: $0, onChange: $1) },
+         makeClient: @escaping MakeClient = { config, onChange in
+             GatewayClient(config: config, onChange: onChange, poster: UserNoticePoster())
+         },
          pairer: @escaping Pairer = { try Pairing.run(link: $0, name: $1, signer: $2) }) {
         self.store = store
         self.monitorsNetwork = monitorsNetwork

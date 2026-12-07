@@ -34,6 +34,11 @@ lease like memory_forget: any authenticated surface may pin gym or default, or c
 pin. The snapshot carries the current loadout, and a change from either input (an
 explicit message or an override) pushes a loadout event to every live session. A
 surface that reconnects reads it from the snapshot, never from its own rows.
+
+System notices are the pending OS notifications. The snapshot and a notices push carry
+them only to the surface that holds presence; every other session gets an empty list.
+notify_ack is fenced like send. A fresh ack authorizes that surface to post once; a
+repeat returns replayed and authorizes nothing. A done notice is not offered again.
 """
 
 from __future__ import annotations
@@ -52,6 +57,8 @@ from gameshark.memory import ID_RE as MEMORY_ID_RE
 from gameshark.memory import MAX_TEXT as MEMORY_TEXT
 from gameshark.memory import MemoryConflict, MemoryDuplicate, MemoryLimit, MemorySuperseded
 from gameshark.net_gateway import AuthRequest, TLSSession
+from gameshark.notices import acknowledge
+from gameshark.notices import pending as pending_notices
 from gameshark.presence import ACKED, COMMITTED
 from gameshark.stark_chat import CONVERSATION, StarkChatAdapter
 from gameshark.store import write_txn
@@ -62,7 +69,7 @@ MAX_TEXT = 8 * 1024
 PAGE = 500
 SERVER = "gameshark-runtime/0.4"
 CONVERSATIONS = frozenset({CONVERSATION})   # the only conversations a surface may touch
-FEATURES = ("memory", "loadout")            # optional commands this runtime serves
+FEATURES = ("memory", "loadout", "notices")  # optional commands this runtime serves
 
 
 class Invalid(Exception):
@@ -157,6 +164,7 @@ class SurfaceAPI:
             "memory_correct": self._memory_correct,
             "memory_forget": self._memory_forget,
             "loadout_set": self._loadout_set,
+            "notify_ack": self._notify_ack,
         }
 
     # ------------------------------------------------------------------ loop hooks
@@ -265,6 +273,8 @@ class SurfaceAPI:
             "memory": self._memory_summary(),
             # What Stark wears: runtime owned, the same on every surface.
             "loadout": self._loadout(),
+            # Pending OS notifications. Only the holding surface is offered any.
+            "notices": self._notices_for(surface),
         }
 
     def _sync(self, sess: Session, msg: dict) -> dict:
@@ -404,6 +414,26 @@ class SurfaceAPI:
 
     def _loadout(self) -> dict:
         return self._loadout_store().current().view()
+
+    # ------------------------------------------------------------------ notices
+    def _notify_ack(self, sess: Session, msg: dict) -> dict:
+        notice_id = msg.get("notice_id")
+        if (not isinstance(notice_id, str) or not notice_id or len(notice_id) > 256
+                or any(ord(c) < 32 for c in notice_id)):
+            raise Invalid("notice_id must be 1 to 256 characters without controls")
+        gen = _int(msg, "presence_gen", 0)
+        sup = self.sup
+        assert sup.presence is not None
+        fresh = acknowledge(sup.conn, sup.agent_id, sup.lease, sup.generation,
+                            sup.presence, sess.surface, gen, notice_id, sup.clock)
+        return {"notice_id": notice_id, "replayed": not fresh}
+
+    def _notices_for(self, surface: str) -> list[dict]:
+        pm = self.sup.presence
+        assert pm is not None
+        if pm.current().surface != surface:
+            return []
+        return pending_notices(self.sup.conn, self.sup.agent_id)
 
     # ------------------------------------------------------------------ devices
     def _authenticate(self, sess: Session, req: AuthRequest) -> None:
@@ -580,8 +610,24 @@ class SurfaceAPI:
         loadout = self._loadout()
         if self._changed("loadout", loadout):
             self._push(sessions, "loadout", loadout)
+        # After rows, so the banner never races ahead of the reply it names. Only the
+        # holder receives the pending list; everyone else is told there are none.
+        self._push_notices(sessions)
         # After rows, so a surface never shows Stark idle before his reply has arrived.
         self._push_activity(sessions)
+
+    def _push_notices(self, sessions: list[Session]) -> None:
+        pm = self.sup.presence
+        assert pm is not None
+        holder = pm.current().surface
+        offered = pending_notices(self.sup.conn, self.sup.agent_id)
+        ids = tuple(n["id"] for n in offered)
+        if not self._changed("notices", (holder, ids)):
+            return
+        for s in sessions:
+            self.rev += 1
+            s.send({"type": "event", "kind": "notices", "rev": self.rev,
+                    "data": {"notices": offered if s.surface == holder else []}})
 
     def _push_activity(self, sessions: list[Session] | None = None) -> None:
         """Push activity if it changed. Called at once when work begins, since that work
