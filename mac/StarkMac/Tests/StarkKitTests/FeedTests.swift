@@ -81,6 +81,21 @@ import Testing
         #expect(FeedText.line(Announcement(id: "e", items: [], count: 1)) == "One new update.")
     }
 
+    @Test func labelsNameTheSourceAndWhatMayInterruptNow() {
+        let item = FeedItem(id: 1, kind: "ci_failure", priority: "urgent", repo: "acme/widget",
+                            pr: 42, summary: "s", reason: "r")
+        #expect(FeedText.title(item) == "widget #42")
+        #expect(AttentionMode.allCases.map(\.label) == ["Everything", "Urgent only", "Quiet"])
+        #expect(FeedText.attention(.standard) == "Urgent only")
+        let standing = AttentionState(mode: .quiet, effective: .quiet)
+        #expect(!standing.isTimedQuiet && FeedText.attention(standing) == "Quiet")
+        let timed = AttentionState(mode: .all, effective: .quiet, quietUntil: 1796669108)
+        #expect(timed.isTimedQuiet && FeedText.attention(timed).hasPrefix("Quiet until "))
+        // A deadline the runtime has not cleared yet, after the quiet ended: the mode.
+        let ended = AttentionState(mode: .all, effective: .all, quietUntil: 1796669108)
+        #expect(!ended.isTimedQuiet && FeedText.attention(ended) == "Everything")
+    }
+
     @Test func theBadgeCountsUnreadAndHidesAtZero() {
         var v = FeedView.empty
         #expect(FeedText.badge(v) == nil)
@@ -262,6 +277,39 @@ import Testing
         #expect(!ghostVoice.canAnnounce)
         ghostVoice.observe(announce(away, NoticeMachineTests.a2))
         #expect(ghostEngine.spoken.isEmpty)
+    }
+
+    @Test func theGateIsReportedOnceEachTimeItChanges() {
+        let (voice, _) = speaker()
+        var seen: [Bool] = []
+        voice.onCanAnnounce = { seen.append($0) }
+        let feed = Feed()
+        voice.observe(feed.next())
+        voice.observe(feed.next())                      // still able: no second report
+        #expect(seen == [true])
+        voice.setMuted(true)
+        voice.setMuted(false)
+        #expect(seen == [true, false, true])
+        voice.setListening(true)                        // the microphone is open
+        voice.setListening(false)
+        #expect(seen == [true, false, true, false, true])
+        voice.setSuspended(true)                        // off screen
+        #expect(seen.last == false && !voice.canAnnounce)
+    }
+
+    @Test func stopActsOnAnUpdateAsItDoesOnAReply() {
+        let (voice, engine) = speaker()
+        let feed = Feed()
+        voice.observe(feed.next())
+        #expect(!voice.isSpeaking)
+        voice.observe(announce(feed, NoticeMachineTests.a1))
+        #expect(voice.isSpeaking && voice.speakingSeq == nil)
+        voice.stop()
+        #expect(!voice.isSpeaking)
+        voice.observe(feed.reply("the answer"))
+        #expect(voice.isSpeaking && voice.speakingSeq == 1)
+        engine.finish()
+        #expect(!voice.isSpeaking)
     }
 
     @Test func theMicrophoneSilencesAnUpdateAndNothingResumes() {

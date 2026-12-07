@@ -151,6 +151,23 @@ final class FakeClient: PocketClient, @unchecked Sendable {
         return "op"
     }
     func discardMemoryOp(_ opId: String) {}
+    /// Every value the model handed to setInterruptible, in order.
+    var interruptible: [Bool] = []
+    var acks: [[Int]?] = []
+    var attention: [String] = []
+}
+
+extension FakeClient: PocketFeedClient {
+    func setInterruptible(_ on: Bool) { interruptible.append(on) }
+    func ackFeed(_ ids: [Int]?) { acks.append(ids) }
+    func setAttention(_ mode: AttentionMode) -> String {
+        attention.append(mode.rawValue)
+        return "at"
+    }
+    func quiet(for seconds: Double) -> String {
+        attention.append("quiet \(Int(seconds))")
+        return "at"
+    }
 }
 
 /// Shared setup for model tests: a stored pairing and a FakeClient per connection.
@@ -1055,5 +1072,105 @@ final class PocketVoiceDraftLayoutTests: PocketHarness {
         model.listen.insertIntoComposer()
         XCTAssertEqual(model.draft, "Second take, edited")
         XCTAssertEqual(c.sent, [transcript + " Thanks"])
+    }
+}
+
+/// Phase 4.5A: the phone claims an update's one interruption only while its voice could
+/// speak it, speaks what the claim returned once, and decides nothing else.
+@MainActor
+final class PocketFeedTests: PocketHarness {
+    var engine = SilentEngine()
+
+    func voiced() throws -> (PocketModel, FakeClient) {
+        engine = SilentEngine()
+        let model = try pairedModel(voice: SpeechCoordinator(engine: engine,
+                                                             store: MemorySpeechStore()))
+        return (model, clients[0])
+    }
+
+    func here(_ c: FakeClient, holder: String? = nil) {
+        c.emit {
+            $0.connection = .live
+            $0.identity = Identity(agentId: "stark", uuid: "uuid")
+            $0.presence = PresenceInfo(surface: holder ?? surface, home: "mac", generation: 2)
+            $0.handoff = nil
+            $0.feedAvailable = true
+        }
+    }
+
+    let failure = FeedItem(id: 1, kind: "ci_failure", priority: "urgent", repo: "acme/widget",
+                           pr: 42, summary: "test failure", reason: "CI test concluded failure")
+
+    func testTheVoiceGateReachesTheClientWhateverChangesIt() async throws {
+        let (model, c) = try voiced()
+        XCTAssertEqual(c.interruptible, [false])            // a new client starts unable
+        here(c)
+        await settle { c.interruptible.last == true }
+        XCTAssertEqual(c.interruptible, [false, true])
+        model.voice.setMuted(true)
+        XCTAssertEqual(c.interruptible.last, false)
+        model.voice.setMuted(false)
+        XCTAssertEqual(c.interruptible.last, true)
+        model.scenePhase(.background)                       // off screen Stark is silent
+        XCTAssertEqual(c.interruptible.last, false)
+        model.scenePhase(.active)
+        here(c)                                             // the reconnect's first state
+        await settle { c.interruptible.last == true }
+        XCTAssertEqual(c.interruptible.last, true)
+        here(c, holder: "mac")                              // Stark went home
+        await settle { c.interruptible.last == false }
+        XCTAssertEqual(c.interruptible.last, false)
+    }
+
+    func testAClaimedUpdateIsSpokenOnceAndIsNotARow() async throws {
+        let (model, c) = try voiced()
+        here(c)
+        await settle { model.voice.canAnnounce }
+        c.emit {
+            $0.feed = FeedView(unread: 1, urgent: 1, items: [self.failure], attention: .standard)
+            $0.announcement = Announcement(id: "op-1", items: [self.failure], count: 1)
+        }
+        await settle { self.engine.spoken.count == 1 }
+        XCTAssertEqual(engine.spoken.count, 1)
+        XCTAssertTrue(model.voice.speakingNotice)
+        XCTAssertNil(model.voice.speakingSeq)
+        XCTAssertEqual(model.visibleRows.count, 0)
+        c.emit { _ in }                                     // republished, nothing new
+        await settle()
+        XCTAssertEqual(engine.spoken.count, 1)
+        XCTAssertEqual(c.sent, [])
+        XCTAssertTrue(c.acks.isEmpty)                       // hearing it is not reading it
+    }
+
+    func testMarkingReadNeedsStarkHereAndTheModeDoesNot() async throws {
+        let (model, c) = try voiced()
+        here(c)
+        c.emit {
+            $0.feed = FeedView(unread: 1, urgent: 1, items: [self.failure], attention: .standard)
+        }
+        await settle { model.canAckFeed && model.feed.unread == 1 }
+        model.ackFeed()
+        XCTAssertEqual(c.acks.count, 1)
+        here(c, holder: "mac")
+        await settle { !model.canAckFeed }
+        model.ackFeed()
+        XCTAssertEqual(c.acks.count, 1)
+        model.quiet(for: 3600)
+        model.setAttention(.all)
+        XCTAssertEqual(c.attention, ["quiet 3600", "all"])
+    }
+
+    func testAnOlderRuntimeShowsNoFeed() async throws {
+        let (model, c) = try voiced()
+        c.emit {
+            $0.connection = .live
+            $0.identity = Identity(agentId: "stark", uuid: "uuid")
+            $0.presence = PresenceInfo(surface: self.surface, home: "mac", generation: 2)
+        }
+        await settle { model.state?.connection.isLive == true }
+        XCTAssertFalse(model.feedAvailable)
+        XCTAssertFalse(model.canAckFeed)
+        model.ackFeed()
+        XCTAssertTrue(c.acks.isEmpty)
     }
 }

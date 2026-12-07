@@ -76,6 +76,18 @@ struct MainView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 VoiceButtons(voice: model.voice)
+                if model.feedAvailable {
+                    Button { model.showFeed = true } label: {
+                        HStack(spacing: 2) {
+                            Image(systemName: model.feed.urgent > 0 ? "bell.badge" : "bell")
+                            if let count = FeedText.badge(model.feed) {
+                                Text(count).font(.caption.monospacedDigit())
+                            }
+                        }
+                    }
+                    .accessibilityLabel("Updates, \(model.feed.unread) unread")
+                    .accessibilityIdentifier("updatesButton")
+                }
                 if model.memoryAvailable {
                     Button { model.showMemories = true } label: { Image(systemName: "brain") }
                         .accessibilityLabel("Saved memories")
@@ -86,8 +98,9 @@ struct MainView: View {
             }
             .sheet(isPresented: $settings) { SettingsView(model: model) }
             .sheet(isPresented: $model.showMemories) { MemoriesView(model: model) }
+            .sheet(isPresented: $model.showFeed) { UpdatesView(model: model) }
             // A sheet covers the composer and its Stop Listening action: close the mic first.
-            .onChange(of: settings || model.showMemories) { _, covered in
+            .onChange(of: settings || model.showMemories || model.showFeed) { _, covered in
                 if covered { model.listen.stopListening(.covered) }
             }
             .onChange(of: focused) { _, f in model.inputFocused = f }
@@ -104,6 +117,9 @@ struct HeaderView: View {
         HStack(alignment: .bottom, spacing: 16) {
             AvatarView(stage: model.stage, ghost: !active)
                 .frame(width: 98, height: 119)
+                .overlay(alignment: .topTrailing) {
+                    if model.feedAvailable { FeedBadge(feed: model.feed) }
+                }
                 .contentShape(Rectangle())
                 .onTapGesture { model.voice.stop() }    // tap Stark to silence him
                 .accessibilityAction(named: "Stop Speaking") { model.voice.stop() }
@@ -288,7 +304,7 @@ struct VoiceButtons: View {
     let voice: SpeechCoordinator
 
     var body: some View {
-        if voice.speakingSeq != nil {
+        if voice.isSpeaking {
             Button { voice.stop() } label: { Image(systemName: "stop.fill") }
                 .accessibilityLabel("Stop speaking")
                 .accessibilityIdentifier("stopSpeechButton")
@@ -605,6 +621,121 @@ struct MemoriesView: View {
                 }
             }
         }
+    }
+}
+
+/// The unread count on Stark himself, red when something urgent waits.
+struct FeedBadge: View {
+    let feed: FeedView
+
+    var body: some View {
+        if let count = FeedText.badge(feed) {
+            Text(count)
+                .font(.caption2.weight(.bold).monospacedDigit())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(feed.urgent > 0 ? Color.red : Color.gray, in: Capsule())
+                .accessibilityLabel("\(feed.unread) unread updates")
+                .accessibilityIdentifier("feedBadge")
+        }
+    }
+}
+
+/// Stark's updates (Phase 4.5A): the runtime's unread list, Mark All Read, and what may
+/// interrupt. Every control is a typed command to the Mac; the phone decides nothing.
+struct UpdatesView: View {
+    let model: PocketModel
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        let feed = model.feed
+        let now = feed.attention
+        NavigationStack {
+            List {
+                Section {
+                    if feed.items.isEmpty {
+                        Text("Nothing new.").foregroundStyle(.secondary)
+                    }
+                    // The runtime sends oldest first; the newest belongs at the top.
+                    ForEach(feed.items.reversed()) { item in row(item) }
+                } footer: {
+                    if feed.unread > feed.items.count {
+                        Text("Showing the newest \(feed.items.count) of \(feed.unread).")
+                    } else if !model.canAckFeed {
+                        Text("Jack In to mark updates read.")
+                    }
+                }
+                Section {
+                    ForEach(AttentionMode.allCases, id: \.self) { mode in
+                        Button { model.setAttention(mode) } label: {
+                            HStack {
+                                Text(mode.label).foregroundStyle(Color.primary)
+                                Spacer()
+                                if now.mode == mode && !now.isTimedQuiet {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                        .accessibilityIdentifier("attention-\(mode.rawValue)")
+                    }
+                    Button("Quiet for 1 Hour") { model.quiet(for: 3600) }
+                        .accessibilityIdentifier("quietHourButton")
+                    Button("Quiet for 8 Hours") { model.quiet(for: 8 * 3600) }
+                    LabeledContent("Now") {
+                        HStack(spacing: 6) {
+                            if model.attentionPending { ProgressView() }
+                            Text(FeedText.attention(now))
+                        }
+                    }
+                    .accessibilityIdentifier("attentionNow")
+                } header: {
+                    Text("What may interrupt")
+                } footer: {
+                    Text("Stark says an update once, on the device he is on. Under Quiet, "
+                         + "updates wait here in silence. Choosing a mode ends a timed quiet.")
+                }
+                .disabled(model.state?.connection.isLive != true)
+            }
+            .navigationTitle("Updates")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Mark All Read") { model.ackFeed() }
+                        .disabled(!model.canAckFeed || feed.unread == 0)
+                        .accessibilityIdentifier("markAllReadButton")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+
+    /// One update. The summary may carry a stranger's words: it is drawn verbatim, as
+    /// plain text, and never spoken.
+    private func row(_ item: FeedItem) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: item.isUrgent ? "exclamationmark.circle.fill" : "circle")
+                .foregroundStyle(item.isUrgent ? Color.red : Color.secondary)
+                .accessibilityLabel(item.isUrgent ? "Urgent" : "Update")
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text(verbatim: FeedText.title(item)).font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(Date(timeIntervalSince1970: item.created), style: .time)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Text(verbatim: item.summary).font(.callout).lineLimit(4)
+            }
+            if let link = item.link, link.scheme == "https" {
+                Button { openURL(link) } label: {
+                    Image(systemName: "arrow.up.right.square")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Open in the browser")
+            }
+        }
+        .accessibilityIdentifier("update-\(item.id)")
     }
 }
 

@@ -56,6 +56,15 @@ public enum AttentionMode: String, Codable, Equatable, Sendable, CaseIterable {
         let raw = try decoder.singleValueContainer().decode(String.self)
         self = AttentionMode(rawValue: raw) ?? .quiet
     }
+
+    /// What a control calls the mode.
+    public var label: String {
+        switch self {
+        case .all: "Everything"
+        case .urgent: "Urgent only"
+        case .quiet: "Quiet"
+        }
+    }
 }
 
 /// The runtime's attention row: the standing mode, and what applies now (a timed quiet
@@ -67,6 +76,9 @@ public struct AttentionState: Codable, Equatable, Sendable {
     public var quietUntil: Double?
 
     public static let standard = AttentionState(mode: .urgent, effective: .urgent)
+
+    /// A timed quiet lies over the standing mode right now.
+    public var isTimedQuiet: Bool { quietUntil != nil && effective == .quiet }
 
     public init(mode: AttentionMode, effective: AttentionMode, quietUntil: Double? = nil) {
         self.mode = mode
@@ -167,5 +179,18 @@ public enum FeedText {
 
     public static func badge(_ v: FeedView) -> String? {
         v.unread == 0 ? nil : (v.unread > 99 ? "99+" : "\(v.unread)")
+    }
+
+    /// A row's heading: where the update came from.
+    public static func title(_ item: FeedItem) -> String {
+        "\(name(item.repo)) #\(item.pr)"
+    }
+
+    /// What may interrupt now, for a control's label: the standing mode, or the hour a
+    /// timed quiet ends.
+    public static func attention(_ a: AttentionState) -> String {
+        guard a.isTimedQuiet, let until = a.quietUntil else { return a.effective.label }
+        let end = Date(timeIntervalSince1970: until)
+        return "Quiet until " + end.formatted(date: .omitted, time: .shortened)
     }
 }

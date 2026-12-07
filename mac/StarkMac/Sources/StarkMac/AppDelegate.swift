@@ -67,6 +67,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             _ = model.state.presence
             _ = model.voice.speakingSeq
             _ = model.voice.settings.muted
+            _ = model.voice.speakingNotice
+            _ = model.state.feed.unread
+            _ = model.showFeed
         } onChange: {
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
@@ -87,6 +90,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             + "presence=\(s.presence.map { "\($0.surface)@\($0.generation)" } ?? "-") "
             + "voice=\(model.voice.speakingSeq.map(String.init) ?? "-")"
             + "\(model.voice.settings.muted ? "/muted" : "") "
+            + "feed=\(s.feed.unread)/\(s.feed.urgent)"
+            + "\(model.voice.speakingNotice ? "/speaking" : "") uview=\(model.showFeed) "
             + "origin=\(Int(panel.panel.frame.minX)),\(Int(panel.panel.frame.minY))"
         guard line != lastShot else { return }
         lastShot = line
@@ -138,6 +143,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             model.showMemories = args.first != "close"
         case "forget" where args.count == 1:
             model.forgetMemory(args[0])
+        case "updates":
+            panel.setChat(open: true)
+            model.showFeed = args.first != "close"
+        case "ack":
+            model.ackFeed()
+        case "attention" where args.count == 1:
+            // A mode by name, or a number of seconds for a timed quiet.
+            if let mode = AttentionMode(rawValue: args[0]) {
+                model.setAttention(mode)
+            } else if let seconds = Double(args[0]), seconds > 0 {
+                model.quiet(for: seconds)
+            }
         case "clickthrough":
             setClickThrough(args.first != "off")
         case "reconnect":
@@ -293,7 +310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mute.state = v.settings.muted ? .on : .off
         m.addItem(mute)
         let stop = item("Stop Speaking", #selector(stopSpeaking), ".")
-        stop.isEnabled = v.speakingSeq != nil
+        stop.isEnabled = v.isSpeaking
         m.addItem(stop)
         m.addItem(.separator())
         let current = v.settings.voiceIdentifier

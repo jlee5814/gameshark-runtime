@@ -21,6 +21,12 @@ public final class SpeechCoordinator {
     /// This surface could speak an update now: armed and not muted. The app forwards it
     /// to GatewayClient.setInterruptible, which gates the claim.
     public private(set) var canAnnounce = false
+    /// Stark is talking: a reply or an update. What Stop and a tap on him act on.
+    public var isSpeaking: Bool { speakingSeq != nil || speakingNotice }
+    /// Called whenever canAnnounce changes, whatever changed it (presence, mute, the
+    /// microphone, leaving the screen). The app's whole wiring is to hand the value to
+    /// GatewayClient.setInterruptible.
+    @ObservationIgnored public var onCanAnnounce: ((Bool) -> Void)?
 
     @ObservationIgnored private var machine: SpeechMachine
     @ObservationIgnored private var notices = NoticeMachine()
@@ -116,7 +122,11 @@ public final class SpeechCoordinator {
         speakingSeq = machine.speaking?.seq
         speakingNotice = notices.speaking != nil
         canReplay = machine.isArmed
-        canAnnounce = machine.isArmed && !machine.muted
+        let could = machine.isArmed && !machine.muted
+        if could != canAnnounce {
+            canAnnounce = could
+            onCanAnnounce?(could)
+        }
     }
 
     /// The update line, after the reply machine has had the event: replies come first.

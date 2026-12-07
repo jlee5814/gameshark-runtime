@@ -34,6 +34,17 @@ protocol PocketLoadoutClient: AnyObject {
 
 extension GatewayClient: PocketLoadoutClient {}
 
+/// The feed commands (Phase 4.5A), apart from PocketClient for the same reason.
+/// GatewayClient is the only production conformer.
+protocol PocketFeedClient: AnyObject {
+    func setInterruptible(_ on: Bool)
+    func ackFeed(_ ids: [Int]?)
+    @discardableResult func setAttention(_ mode: AttentionMode) -> String
+    @discardableResult func quiet(for seconds: Double) -> String
+}
+
+extension GatewayClient: PocketFeedClient {}
+
 /// The phone's whole view of Stark. Identity, presence, duties, and rows come from the
 /// runtime through GatewayClient; this object keeps only UI facts (draft, viewed cursor)
 /// and the pairing in the Keychain. It never holds agent state of its own.
@@ -108,6 +119,9 @@ final class PocketModel {
             trace: SpeechLog.trace,
             submit: { [weak self] text in self?.submit(text) ?? false },
             insert: { [weak self] text in self?.insertIntoComposer(text) })
+        // The client claims an update's one interruption only while this voice could
+        // speak it: Stark here, unmuted, on screen, the microphone closed.
+        self.voice.onCanAnnounce = { [weak self] on in self?.feedClient?.setInterruptible(on) }
         if environment["STARK_RESET"] == "1" { store.wipe() }
         if let endpoint = store.loadDevice() {
             connect(endpoint)
@@ -251,6 +265,7 @@ final class PocketModel {
         let box = draftBox
         c.setDraftProvider { box.get() }        // a jack out carries the unsent composer text
         client = c
+        feedClient?.setInterruptible(voice.canAnnounce)     // a new client starts unable
         if let network { c.setPath(network) }
         isPaired = true
         listen.reset(.unpaired)                 // presence comes from this connection only
@@ -377,6 +392,27 @@ final class PocketModel {
     func setLoadout(_ l: Loadout?) {
         (client as? PocketLoadoutClient)?.setLoadout(l)
     }
+
+    // MARK: updates
+
+    /// The Updates sheet is open.
+    var showFeed = false
+    var feedAvailable: Bool { state?.feedAvailable ?? false }
+    var feed: FeedView { state?.feed ?? .empty }
+    /// Marking read needs Stark here; the mode may be set from any surface.
+    var canAckFeed: Bool { state?.canAckFeed ?? false }
+    var attentionPending: Bool { state?.attentionOp != nil }
+    private var feedClient: (any PocketFeedClient)? { client as? PocketFeedClient }
+
+    func ackFeed() {
+        guard canAckFeed else { return }
+        feedClient?.ackFeed(nil)
+    }
+
+    /// The standing mode; choosing one also ends a timed quiet.
+    func setAttention(_ mode: AttentionMode) { feedClient?.setAttention(mode) }
+
+    func quiet(for seconds: Double) { feedClient?.quiet(for: seconds) }
 
     // MARK: memory
 
