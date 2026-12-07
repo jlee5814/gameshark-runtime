@@ -52,7 +52,7 @@ class Runtime:
     def __init__(self, db: Path, sock_dir: Path, gate: Gate | None = None,
                  github=None, lan: bool = False, allow=None, limiter=None,
                  port: int = 0, tailnet_allow=None, providers=None, spec=None,
-                 tracker_policy=None) -> None:
+                 tracker_policy=None, privacy=None, retry_s: float = 0.05) -> None:
         self.db = db
         self.sock = sock_dir / "stark.sock"
         self.token_path = sock_dir / "gateway.token"
@@ -79,6 +79,10 @@ class Runtime:
         self.providers = providers
         self.spec = spec
         self.tracker_policy = tracker_policy
+        # Set: the companion conversation's privacy class (default: local only).
+        self.privacy = privacy
+        # Least delay before a refused reply's event is handed back to its handler.
+        self.retry_s = retry_s
         self.logs: list[str] = []
         self.thread = threading.Thread(target=self._run, name="coordinator", daemon=True)
 
@@ -86,7 +90,8 @@ class Runtime:
         try:
             sup = AgentSupervisor(db_path=self.db, agent_id=AGENT, owner_token=HOST,
                                   lease_ttl_s=6.0)
-            self.chat = StarkChatAdapter(**({"spec": self.spec} if self.spec else {}))
+            chat_kw = {k: v for k, v in (("spec", self.spec), ("privacy", self.privacy)) if v}
+            self.chat = StarkChatAdapter(**chat_kw)
             sup.add_adapter(self.chat)
             if self.github is not None:
                 from sims.github_monitor import GitHubMonitorAdapter
@@ -102,7 +107,7 @@ class Runtime:
             sup.enable_inference(configs,
                                  policy=RouterPolicy(agent_in_flight=2,
                                                      conversation_in_flight=1),
-                                 tracker_policy=self.tracker_policy, retry_s=0.05)
+                                 tracker_policy=self.tracker_policy, retry_s=self.retry_s)
             sup.start()
             self.uuid = sup.identity.uuid
             server = GatewayServer(self.sock, self.token,
