@@ -16,6 +16,7 @@ One prompt assigns a responsibility; the daemon keeps it across restarts.
     uv run python stark.py devices                   # paired devices; `devices revoke <id>`
     uv run python stark.py drafts                    # carried drafts no surface confirmed
     uv run python stark.py memory                    # saved memories; `memory forget <id>`
+    uv run python stark.py attention                 # what may interrupt; `attention quiet --for 2h`
     uv run python stark.py doctor                    # read only preflight of this host
 
 Installed, the same commands run as `stark ...` (`uv run stark doctor`).
@@ -355,7 +356,8 @@ def cmd_run(args) -> int:
 
     def on_new(note: dict) -> None:
         log(f"[{note['kind']}] {note['repo']}#{note['pr']} {note['summary']}")
-        if args.notify:
+        # A banner is passive and shows every update, unless the operator asked for quiet.
+        if args.notify and not note.get("quiet"):
             macos_banner(note)
 
     try:
@@ -611,6 +613,49 @@ def cmd_loadout(args) -> int:
     return 0
 
 
+_DURATION = re.compile(r"^(\d+(?:\.\d+)?)([smhd]?)$")
+
+
+def duration(text: str) -> float:
+    """Seconds from 90, 45s, 30m, 2h, or 1d."""
+    m = _DURATION.match(text.strip().lower())
+    if not m or float(m.group(1)) <= 0:
+        raise argparse.ArgumentTypeError("a duration such as 45s, 30m, 2h, or 1d")
+    return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def cmd_attention(args) -> int:
+    """Show what may interrupt, or set it: all, urgent, or quiet as the standing mode, or
+    `quiet --for 2h` as a timed quiet over it. A change goes through the control queue,
+    so a running daemon applies it under its lease."""
+    from gameshark.attention import current
+
+    if args.mode != "show":
+        payload = {"op_id": f"cli-{secrets.token_hex(16)}"}
+        if args.quiet_for is not None:
+            payload["quiet_for_s"] = args.quiet_for
+        else:
+            payload["mode"] = args.mode
+        conn = connect(args.db)
+        rid = enqueue_control(conn, AGENT, "stark", "attention", payload)
+        conn.close()
+        if InstanceLock(args.db).held_elsewhere():
+            _poke_daemon(args)
+            print(f"queued attention {args.mode} {rid}; the running daemon applies it now")
+            return 0
+        return _apply_now(args, rid)
+    conn = connect(args.db)
+    try:
+        at = current(conn, AGENT, time.time())
+    finally:
+        conn.close()
+    timed = ""
+    if at.quiet_until is not None:
+        timed = time.strftime(", quiet until %m-%d %H:%M", time.localtime(at.quiet_until))
+    print(f"attention {at.effective} (standing {at.mode}{timed})")
+    return 0
+
+
 def _apply_now(args, rid: int) -> int:
     try:
         with InstanceLock(args.db):
@@ -794,6 +839,11 @@ def build_parser() -> argparse.ArgumentParser:
     lo = sub.add_parser("loadout", help="show Stark's avatar loadout, or pin or clear it")
     lo.add_argument("action", nargs="?", choices=["show", "gym", "default", "auto"],
                     default="show")
+    at = sub.add_parser("attention", help="show or set which updates may interrupt")
+    at.add_argument("mode", nargs="?", choices=["show", "all", "urgent", "quiet"],
+                    default="show")
+    at.add_argument("--for", dest="quiet_for", type=duration, default=None,
+                    help="with quiet: a timed quiet (45s, 30m, 2h, 1d) over the standing mode")
     j = sub.add_parser("jack", help="move Stark's presence to another surface")
     j.add_argument("surface")
     sub.add_parser("status")
@@ -833,6 +883,8 @@ def main(argv: list[str] | None = None) -> int:
         if chat_spec(args).history_budget < persona_floor():
             ap.error("--context-window leaves no room for Stark's persona and a message; "
                      "raise it or lower --max-tokens or --memory-budget")
+    if args.cmd == "attention" and args.quiet_for is not None and args.mode != "quiet":
+        ap.error("--for goes with quiet: attention quiet --for 2h")
     if args.cmd == "doctor":
         return cmd_doctor(args)               # before anything creates a file
     args.db.parent.mkdir(parents=True, exist_ok=True)
@@ -840,7 +892,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_control(args, args.cmd)
     return {"run": cmd_run, "status": cmd_status, "feed": cmd_feed, "ack": cmd_ack,
             "pair": cmd_pair, "devices": cmd_devices, "drafts": cmd_drafts,
-            "memory": cmd_memory, "loadout": cmd_loadout}[args.cmd](args)
+            "memory": cmd_memory, "loadout": cmd_loadout,
+            "attention": cmd_attention}[args.cmd](args)
 
 
 if __name__ == "__main__":
