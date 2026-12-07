@@ -253,6 +253,8 @@ class StarkChatAdapter:
             self.waiting = None
             if self.pending == call_id:
                 self.pending = None
+        # The call_id stays cancelled across restart (R9). Once its event acks, retry()
+        # starts the next numbered call; this one is never rerun.
         return cancelled
 
     def ensure_reply(self) -> str | None:

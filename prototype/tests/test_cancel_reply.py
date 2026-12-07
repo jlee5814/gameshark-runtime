@@ -1,11 +1,12 @@
 """Cancel reply: a user can cancel a pending or in-flight reply, and the runtime honors it.
 
-Tests the full cancel path: surface command → journal cancel → commit refusal → restart
-recovery, with race conditions, stale presence fencing, and SIGKILL survival.
+Tests the full cancel path: surface command, journal cancel, commit refusal, and restart
+recovery, with race conditions, stale presence fencing, and real subprocess SIGKILL.
 """
 
 from __future__ import annotations
 
+import os
 import signal
 import sqlite3
 import subprocess
@@ -18,28 +19,23 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from gameshark.clock import FakeClock
-from gameshark.errors import FencedError
-from gameshark.gateway_client import GatewayError
+from gameshark.gateway_client import GatewayClient, GatewayError
 from gameshark.inference import (
-    CallCancelled,
     CallSpec,
     Capabilities,
     FakeProvider,
-    FinishReason,
     Locality,
     OpenAICompatProvider,
     ProviderConfig,
     Script,
-    Usage,
 )
 from gameshark.inference.tracker import LoadPlan, TrackerPolicy
 from gameshark.stark_chat import CONVERSATION, call_id_for
-from gameshark.store import connect
-from gameshark.supervisor import AgentSupervisor
+from tests.file_transport import write
 from tests.gateway_runtime import Runtime, short_dir
-from tests.helpers import AGENT, HOST
 from tests.openai_fixture import OpenAIFixture, Reply, completion
+
+ROOT = Path(__file__).resolve().parents[1]
 
 QUICK = TrackerPolicy(plans=(LoadPlan("probe", probe_timeout_s=0.3),), cooldown_s=0.3)
 
@@ -64,8 +60,12 @@ def runtime(tmp_path: Path, *, fake: bool = False, base: str | None = None,
                    spec=spec, tracker_policy=QUICK, lan=lan).start()
 
 
+def _connect(db: Path) -> sqlite3.Connection:
+    return sqlite3.connect(db, timeout=5)
+
+
 def rows(db: Path) -> list[tuple]:
-    conn = sqlite3.connect(db)
+    conn = _connect(db)
     try:
         return conn.execute("SELECT seq, role, content FROM messages WHERE conversation_id=? "
                             "ORDER BY seq", (CONVERSATION,)).fetchall()
@@ -74,7 +74,7 @@ def rows(db: Path) -> list[tuple]:
 
 
 def call_status(db: Path, call_id: str) -> str | None:
-    conn = sqlite3.connect(db)
+    conn = _connect(db)
     try:
         row = conn.execute("SELECT status FROM inference_calls WHERE call_id=?",
                            (call_id,)).fetchone()
@@ -107,8 +107,11 @@ def reply_state(c) -> dict | None:
 def wait_for(pred, timeout: float = 10.0):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
-        if (v := pred()):
-            return v
+        try:
+            if (v := pred()):
+                return v
+        except sqlite3.OperationalError:
+            pass
         time.sleep(0.02)
     raise AssertionError("condition never held")
 
@@ -247,184 +250,159 @@ def test_stale_presence_gen_refuses_cancel(tmp_path):
         rt.close()
 
 
-# ---------------------------------------------------------------------- recovery
-def test_cancel_survives_sigkill_before_provider_returns(tmp_path):
-    """A cancel committed before SIGKILL stays cancelled after restart."""
+# ---------------------------------------------------------------------- real subprocess kills
+# Same shape as tests/test_gateway_daemon.py: a real `stark.py run` process, SIGKILL from
+# the parent, then a fresh process on the same database. Nothing here skips.
+@pytest.fixture
+def env(tmp_path):
+    fixture = tmp_path / "github.json"
+    write(fixture)
     sock_dir = short_dir()
-    
-    script = f"""
-import sys
-import time
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from gameshark.gateway_client import GatewayClient
-from gameshark.inference import FakeProvider, ProviderConfig, Script
-from gameshark.stark_chat import call_id_for, CONVERSATION
-from tests.gateway_runtime import Runtime
+    db = sock_dir / "runtime.db"
+    e = {**os.environ, "GAMESHARK_TRANSPORT": "tests.file_transport:make",
+         "GAMESHARK_FIXTURE": str(fixture), "PYTHONPATH": str(ROOT)}
+    for var in ("GITHUB_TOKEN", "STARK_SOCKET", "STARK_TOKEN", "GAMESHARK_INFERENCE_URL",
+                "GAMESHARK_INFERENCE_MODEL"):
+        e.pop(var, None)
+    return {"env": e, "db": db, "sock": sock_dir / "gateway" / "stark.sock",
+            "token": sock_dir / "gateway" / "gateway.token"}
 
-db = Path(r"{tmp_path / 'runtime.db'}")
-sock_dir = Path(r"{sock_dir}")
 
-# Provider with a long delay so we can cancel before it finishes.
-def providers():
-    from gameshark.inference import Capabilities, Locality
-    caps = Capabilities("test-model", Locality.LOCAL, 4096, max_concurrency=2)
-    p = FakeProvider("test", capabilities=caps)
-    p._scripts[call_id_for(1, 0)] = Script(delays=(5.0, 0.1, 0.1))
-    return [ProviderConfig(p, fingerprint="test")]
+def daemon(env, delay: float = 0.2) -> subprocess.Popen:
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / "stark.py"), "--db", str(env["db"]),
+         "--interval", "0.5", "run", "--fake-model", "--fake-delay", str(delay)],
+        env=env["env"], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    lines: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        lines.append(line)
+        if "gateway listening" in line:
+            return proc
+    raise AssertionError("daemon exited before serving the gateway:\n" + "".join(lines))
 
-rt = Runtime(db, sock_dir, providers=providers).start()
 
-try:
-    with GatewayClient(sock_dir / "stark.sock", "test-mac") as client:
-        client.call("send", conversation_id=CONVERSATION, client_msg_id="m1", text="count to 10",
-                   presence_gen=1)
-        time.sleep(0.5)
-        # Cancel before the provider finishes.
-        result = client.call("cancel_reply", conversation_id=CONVERSATION, seq=1, presence_gen=1)
-        assert result["cancelled"] is True
-        time.sleep(0.3)
-finally:
-    # Exit without closing, simulating a kill mid-work.
-    pass
-"""
-    
-    script_path = tmp_path / "cancel_then_kill.py"
-    script_path.write_text(script)
-    
-    # Run the script in a subprocess and kill it.
-    proc = subprocess.Popen([sys.executable, str(script_path)],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    time.sleep(2.5)  # Let the cancel commit.
-    proc.send_signal(signal.SIGKILL)
-    stdout, stderr = proc.communicate()
-    
-    # Check if there were errors (but don't fail - SIGKILL is expected).
-    if stderr and b"AssertionError" in stderr:
-        raise AssertionError(f"Subprocess assertion failed:\n{stderr.decode()}")
-    
-    # Check if the database was created.
-    db_path = tmp_path / "runtime.db"
-    if not db_path.exists():
-        # The subprocess failed to start or create the database.
-        # This is not a failure of the cancel logic itself.
-        pytest.skip("Subprocess did not create database")
-        return
-    
-    # Restart: the cancel survived (if it committed before the kill).
-    rt = runtime(tmp_path, fake=True)
+def surface(env) -> GatewayClient:
+    return GatewayClient(env["sock"], bytes.fromhex(env["token"].read_text()))
+
+
+def stop(proc: subprocess.Popen, sig=signal.SIGTERM) -> int:
+    proc.send_signal(sig)
+    return proc.wait(timeout=20)
+
+
+def ledger(db: Path, call_id: str) -> list[tuple]:
+    conn = _connect(db)
     try:
-        status = call_status(rt.db, call_id_for(1, 0))
-        # The call might not exist (subprocess never sent), be pending (send but no cancel),
-        # or cancelled (cancel committed before kill). Check what we got.
-        if status is None:
-            pytest.skip("Subprocess did not create any calls")
-            return
-        
-        all_rows = [r[1] for r in rows(rt.db)]
-        # If there's a user row, check for no assistant row.
-        if "user" in all_rows:
-            assert "assistant" not in all_rows, "assistant row should not exist after cancel"
-        
-        # If it was cancelled, lookup should raise CallCancelled.
-        if status == "cancelled":
-            sup = rt.server.sup if hasattr(rt, 'server') and rt.server else rt.sup
-            with pytest.raises(CallCancelled):
-                sup.inference.lookup(call_id_for(1, 0))
+        return conn.execute(
+            "SELECT attempt, status FROM budget_ledger WHERE call_id=? ORDER BY attempt",
+            (call_id,)).fetchall()
     finally:
-        rt.close()
+        conn.close()
 
 
-def test_cancel_after_sigkill_mid_provider_refuses_late_commit(tmp_path):
-    """A cancel after restart refuses a result that was in flight when killed."""
-    # Start a runtime, send a message, kill it mid-call, restart, cancel, restart again.
-    sock_dir = short_dir()
-    
-    script_send = f"""
-import sys
-import time
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from gameshark.gateway_client import GatewayClient
-from gameshark.inference import FakeProvider, ProviderConfig, Script
-from gameshark.stark_chat import call_id_for, CONVERSATION
-from tests.gateway_runtime import Runtime
+def assistant_count(db: Path) -> int:
+    return sum(1 for r in rows(db) if r[1] == "assistant")
 
-db = Path(r"{tmp_path / 'runtime.db'}")
-sock_dir = Path(r"{sock_dir}")
 
-def providers():
-    from gameshark.inference import Capabilities, Locality
-    caps = Capabilities("test-model", Locality.LOCAL, 4096, max_concurrency=2)
-    p = FakeProvider("test", capabilities=caps)
-    p._scripts[call_id_for(1, 0)] = Script(delays=(5.0, 0.1, 0.1))
-    return [ProviderConfig(p, fingerprint="test")]
-
-rt = Runtime(db, sock_dir, providers=providers).start()
-
-try:
-    with GatewayClient(sock_dir / "stark.sock", "test-mac") as client:
-        client.call("send", conversation_id=CONVERSATION, client_msg_id="m1", text="question",
-                   presence_gen=1)
-        time.sleep(1.0)  # Let it start but not finish.
-finally:
-    pass
-"""
-    
-    script_path = tmp_path / "send_then_kill.py"
-    script_path.write_text(script_send)
-    
-    proc = subprocess.Popen([sys.executable, str(script_path)],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    time.sleep(1.5)
-    proc.send_signal(signal.SIGKILL)
-    proc.wait()
-    
-    # First restart: recovery settles the reservation lost, call stays pending.
-    rt = runtime(tmp_path, fake=True)
+def test_cancel_survives_sigkill_before_provider_returns(env):
+    """A cancel committed before the provider returns stays cancelled after SIGKILL."""
+    call = call_id_for(1, 0)
+    d1 = daemon(env, 30)
     try:
-        with rt.client() as mac:
-            # Cancel the pending call.
-            result = cancel_reply(mac, 1)
-            assert result["cancelled"] is True
-        rt.close()
+        with surface(env) as mac:
+            send(mac, "m1", "count slowly")
+            wait_for(lambda: call_status(env["db"], call) == "pending")
+            assert cancel_reply(mac, 1)["cancelled"] is True
+            assert assistant_count(env["db"]) == 0
+        assert d1.poll() is None
+        assert stop(d1, signal.SIGKILL) == -signal.SIGKILL
     finally:
-        pass
-    
-    # Second restart: the cancel survived, replay sees it and refuses.
-    rt2 = runtime(tmp_path, fake=True)
+        if d1.poll() is None:
+            stop(d1, signal.SIGKILL)
+
+    d2 = daemon(env, 0)
     try:
-        assert call_status(rt2.db, call_id_for(1, 0)) == "cancelled"
-        assert [r[1] for r in rows(rt2.db)] == ["system", "user"]
+        # A live call would have answered by now. Replay must not.
+        time.sleep(0.6)
+        assert call_status(env["db"], call) == "cancelled"
+        assert [r[1] for r in rows(env["db"])] == ["system", "user"]
+        with surface(env) as mac:
+            view = reply_state(mac)
+            assert view is not None and view["state"] == "failed"
+            assert view["error"] == "CallCancelled"
     finally:
-        rt2.close()
+        assert stop(d2) == 0
 
 
-# ---------------------------------------------------------------------- retry after cancel
-def test_retry_after_cancel_starts_a_new_attempt(tmp_path, fx: OpenAIFixture):
-    """A retry after a cancelled reply starts a new attempt."""
-    fx.routes["/v1/chat/completions"] = Reply(parts=[completion(["answer"])])
-    
-    rt = runtime(tmp_path, base=fx.base)
+def test_cancel_after_sigkill_mid_provider_refuses_late_commit(env):
+    """SIGKILL mid-call, then cancel, and the successor's result does not commit."""
+    call = call_id_for(1, 0)
+    d1 = daemon(env, 30)
     try:
-        with rt.client() as mac:
-            send(mac, "m1", "question")
-            time.sleep(0.1)
-            
-            # Cancel the first attempt.
-            result = cancel_reply(mac, 1)
-            assert result["cancelled"] is True
-            time.sleep(0.5)
-            
-            # The call is cancelled, but we can retry (which creates a new r1 attempt).
-            # Since the call is cancelled (not failed), retry should be refused.
-            with pytest.raises(GatewayError, match="has no failed reply to retry"):
-                retry_reply(mac, 1)
-            
-            # The cancelled call stays cancelled; no new attempt started.
-            assert call_status(rt.db, call_id_for(1, 0)) == "cancelled"
+        with surface(env) as mac:
+            send(mac, "m1", "still thinking")
+            wait_for(lambda: call_status(env["db"], call) == "pending")
+            assert assistant_count(env["db"]) == 0
+        assert d1.poll() is None
+        assert stop(d1, signal.SIGKILL) == -signal.SIGKILL
     finally:
-        rt.close()
+        if d1.poll() is None:
+            stop(d1, signal.SIGKILL)
+
+    # The successor reruns the same call_id. Cancel once that attempt is in flight, then
+    # let the provider finish: commit must refuse the result.
+    d2 = daemon(env, 5)
+    try:
+        wait_for(lambda: any(a == 2 and s == "reserved" for a, s in ledger(env["db"], call)))
+        with surface(env) as mac:
+            assert cancel_reply(mac, 1)["cancelled"] is True
+        wait_for(lambda: any(a == 2 and s == "settled" for a, s in ledger(env["db"], call)),
+                 timeout=15)
+        assert call_status(env["db"], call) == "cancelled"
+        assert assistant_count(env["db"]) == 0
+        assert ledger(env["db"], call)[0] == (1, "lost")
+    finally:
+        assert stop(d2) == 0
+        assert call_status(env["db"], call) == "cancelled"
+        assert [r[1] for r in rows(env["db"])] == ["system", "user"]
+
+
+def test_retry_after_cancel_starts_a_new_attempt(env):
+    """After a cancelled reply survives SIGKILL, retry runs one new call and commits once."""
+    original = call_id_for(1, 0)
+    d1 = daemon(env, 30)
+    try:
+        with surface(env) as mac:
+            send(mac, "m1", "try again later")
+            wait_for(lambda: call_status(env["db"], original) == "pending")
+            assert cancel_reply(mac, 1)["cancelled"] is True
+        assert d1.poll() is None
+        assert stop(d1, signal.SIGKILL) == -signal.SIGKILL
+    finally:
+        if d1.poll() is None:
+            stop(d1, signal.SIGKILL)
+
+    d2 = daemon(env, 0)
+    try:
+        with surface(env) as mac:
+            view = reply_state(mac)
+            assert view is not None and view["state"] == "failed"
+            assert view["error"] == "CallCancelled"
+            started = retry_reply(mac, 1)
+            assert started == {"conversation_id": CONVERSATION, "seq": 1, "retry": 1,
+                               "replayed": False}
+            wait_for(lambda: assistant_count(env["db"]) == 1)
+            again = retry_reply(mac, 1)
+            assert again["retry"] == 1 and again["replayed"] is True
+        time.sleep(0.4)
+        assert assistant_count(env["db"]) == 1
+        assert call_status(env["db"], original) == "cancelled"
+        assert call_status(env["db"], call_id_for(1, 1)) == "done"
+        text = next(r[2] for r in rows(env["db"]) if r[1] == "assistant")
+        assert text.startswith("[fake model]")
+    finally:
+        assert stop(d2) == 0
 
 
 @pytest.fixture

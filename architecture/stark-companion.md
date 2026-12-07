@@ -266,13 +266,22 @@ answer stays), or the cancel lands first and the commit sees `status=cancelled` 
 
 A cancelled call stays cancelled after SIGKILL: the status row survives restart, and
 replay of the owner's event sees the call cancelled and raises `CallCancelled` instead of
-rerunning it. A retry after cancel is refused (a cancelled call is not a failed one). A
-cancel from a stale presence generation is refused before any write, like other stale
-presence writes.
+rerunning that call_id. The event then acks and the reply view is `failed` with error
+`CallCancelled`. `retry_reply` starts the next numbered call (`call:stark:main:<seq>:r<n>`),
+a new call_id; the cancelled one is never rerun. A retry sent while the cancelled event is
+still pending is refused, the same as a retry of a reply that has not failed. A resend of
+the retry finds the same `r<n>`. A cancel from a stale presence generation is refused
+before any write, like other stale presence writes.
+
+A kill during the provider call, before any cancel, leaves the call pending. The successor
+settles that reservation lost and replays the event as the next attempt. A cancel that
+lands after that restart and before the new attempt commits refuses the late result at
+commit: one winner, no assistant row, status `cancelled`.
 
 Tests. `tests/test_cancel_reply.py` covers cancel before commit, late result refused after
-cancel, cancel vs commit race, stale presence_gen refused, and cancel surviving a real
-SIGKILL restart.
+cancel, cancel vs commit race, stale presence_gen refused, cancel surviving a real
+SIGKILL, a cancel after a SIGKILL mid-call refusing the successor's commit, and a retry
+after that cancel.
 
 ## Not yet built
 

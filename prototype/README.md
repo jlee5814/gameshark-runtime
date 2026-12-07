@@ -121,6 +121,7 @@ supervisor1        effect journal        GitHub (remote)        supervisor2 (res
 | cancel vs commit race has exactly one winner | `test_cancel_vs_commit_race_has_exactly_one_winner` |
 | stale presence_gen refuses cancel | `test_stale_presence_gen_refuses_cancel` |
 | cancel survives SIGKILL restart | `test_cancel_survives_sigkill_before_provider_returns`, `test_cancel_after_sigkill_mid_provider_refuses_late_commit` |
+| retry after a cancelled reply starts one new attempt and leaves the cancelled call uncommitted | `test_retry_after_cancel_starts_a_new_attempt` |
 
 ## Acceptance criteria to test
 
