@@ -94,10 +94,11 @@ def main() -> None:
     sup.revoke("pr", "pr.comment")
     sup.close()
     sup = build(paths)
-    try:
-        sup.submit(pr_event(pr=43, trigger="second"))
-    except PermissionError as e:
-        print(f"refused after restart: {e}")
+    second = pr_event(pr=43, trigger="second")
+    second_key = "pr:acme/widget:43:second"
+    print(f"submit after revoke: {sup.submit(second)}")
+    print(f"effect: {sup.effect_status(second_key)} (dead letter, not sent)")
+    print(f"comments: {github().comment_count(second_key)}")
     print(f"revoked capability still revoked: {not sup.grants.effective('pr', 'pr.comment')}")
     sup.close()
 

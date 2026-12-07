@@ -253,8 +253,6 @@ class WebhookAdapter:
 
     def on_event(self, event: dict) -> None:
         assert self.ctx is not None
-        if "webhook.deliver" not in self.ctx.caps:
-            raise PermissionError("webhook adapter lacks webhook.deliver")
         p = event["payload"]
         topic, ref, body = p["topic"], str(p["ref"]), p.get("body") or {}
         key = op_key(topic, ref)

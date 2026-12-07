@@ -44,6 +44,16 @@ class GrantStore:
                 (self.agent_id, adapter, cap, now),
             )
 
+    def grant(self, adapter: str, cap: str) -> None:
+        """Restore one capability. Explicit: restart and ensure_granted never call this."""
+        now = self.clock.now()
+        with write_txn(self.conn):
+            self.conn.execute(
+                "INSERT INTO grants(agent_id, adapter, cap, granted, updated) VALUES(?,?,?,1,?) "
+                "ON CONFLICT(agent_id, adapter, cap) DO UPDATE SET granted=1, updated=excluded.updated",
+                (self.agent_id, adapter, cap, now),
+            )
+
     def effective(self, adapter: str, cap: str) -> bool:
         row = self.conn.execute(
             "SELECT granted FROM grants WHERE agent_id=? AND adapter=? AND cap=?",

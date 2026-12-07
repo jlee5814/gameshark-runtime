@@ -77,7 +77,13 @@ false block as documented outcomes, over real HTTP, with `SIGKILL` after the 2xx
 the request is in flight. A blocked or dead-lettered effect is resolved with
 `stark effects resolve` (`--landed`, `--retry`, `--abandon`); a kill during that
 transaction leaves either the old row or the new one. A destination that refuses
-dead-letters instead of retrying forever. Ambiguity still blocks. See
+dead-letters instead of retrying forever. A required grant that is revoked at the
+dispatch read dead-letters the same way, and that read sends nothing: not on the live
+path, and not on recovery after `SIGKILL`. Re-granting leaves the row dead.
+`--retry` after the re-grant dispatches once under the same operation key.
+`--landed` and `--abandon` send nothing. A revocation that commits only after a read
+that found the grant effective is not pulled back from the call that read authorized.
+Ambiguity still blocks. See
 [Effects over HTTP](prototype/README.md#effects-over-http-the-failure-boundary).
 
 ## Open work
@@ -89,11 +95,9 @@ Reliability gaps come before new companion features. Known and unresolved:
   stay open. Device audio has no automated coverage beyond its state machines.
 - Cloud inference has never run live. Egress gating, auth redaction, and budgets are CI
   tested only.
-- An event whose capability was revoked stays pending until the grant returns. That inbox
-  case has no dead letter. A retried effect whose capability is revoked stays pending
-  too, and recovery does not send it. A destination that refuses an effect does.
-- A transient destination failure retries for as long as it lasts. Dead letter is only
-  for a rejection, not for an outage.
+- A transient destination failure retries for as long as it lasts. Dead letter is for a
+  rejection or a revoked required grant, not for an outage. A `github.read` revocation
+  pauses the monitor instead: polling stops and the responsibility stays active.
 - Single host. Lease takeover is tested between processes on one machine.
 
 ## Run

@@ -123,8 +123,6 @@ class GameAdapter:
 
     def on_event(self, event: dict) -> None:
         assert self.ctx is not None
-        if "game.move" not in self.ctx.caps:
-            raise PermissionError("game adapter lacks game.move")
         match = event["payload"]["match"]
         turn = int(event["payload"]["turn"])
         rid = f"game:{match}"                 # recurring party support responsibility

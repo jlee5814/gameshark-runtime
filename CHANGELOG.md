@@ -28,8 +28,11 @@ Versions follow the runtime's own milestones. The package version lives in
   existed still clears the escalation. A one-shot duty ends, a dead inbox event whose
   payload matches the intent is acknowledged, and a blocked recurring duty returns to
   active instead of ending.
-- Recovery dispatch checks the durable grant before it sends. `--retry` after a
-  revocation leaves the effect pending and does not call the destination.
+- A revoked required grant dead-letters the effect and its inbox event. The `grants` row
+  is read in the same fenced transaction as that write, and nothing is probed or sent,
+  including on recovery after `SIGKILL`. Re-granting does not send. `--retry` after the
+  re-grant dispatches once under the same operation key. `--landed` and `--abandon` send
+  nothing. A stale generation commits nothing. Restart does not restore the grant.
 
 ### Changed
 

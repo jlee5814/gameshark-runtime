@@ -329,20 +329,22 @@ def test_a_legacy_retry_still_closes_the_duty_when_it_lands(paths, fx):
 
 
 def test_retry_after_a_revoked_grant_does_not_dispatch(paths, fx):
+    """--retry arms the row. Recovery reads the grant, dead-letters it, and does not send."""
     block(paths, fx)
+    sent = (fx.posts(), fx.gets(), fx.count(KEY))
     sup = boot(paths, fx, BOTH)
     sup.revoke("webhook", "webhook.deliver")
     release(sup)
     out = stark(paths["runtime"], "resolve", KEY, "--retry", "--note", "again")
     assert out.returncode == 0 and "retry:applied" in out.stdout
     sup = boot(paths, fx, BOTH)
-    assert sup.effect_status(KEY) == "pending"
-    assert fx.posts() == 0 and fx.count(KEY) == 0
+    assert sup.effect_status(KEY) == "dead_letter"
+    assert (fx.posts(), fx.gets(), fx.count(KEY)) == sent
     assert sup.router.status(EVENT["event_id"]) == "dead"
-    assert sup.recover()["reconciled_effects"] == [f"{KEY}:unauthorized"]
     release(sup)
     sup = boot(paths, fx, BOTH)
-    assert sup.effect_status(KEY) == "pending" and fx.posts() == 0
+    assert sup.effect_status(KEY) == "dead_letter"
+    assert (fx.posts(), fx.gets(), fx.count(KEY)) == sent
     release(sup)
 
 
