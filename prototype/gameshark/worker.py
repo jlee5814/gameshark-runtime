@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Self
 
-from gameshark.errors import Cancelled, FencedError
+from gameshark.errors import Cancelled, FencedError, ResolveRejected
 from gameshark.heartbeat import Heartbeat
 from gameshark.lifecycle import Phase
 from gameshark.supervisor import AgentSupervisor
@@ -103,10 +103,16 @@ def apply_controls(sup: AgentSupervisor) -> list[str]:
     out = []
     for r in rows:
         try:
-            result = sup.registry.get(r["adapter"]).apply_control(r["action"],
-                                                                 json.loads(r["payload"]))
-            status, detail = "applied", str(result)
-        except (KeyError, ValueError) as e:
+            payload = json.loads(r["payload"])
+            if r["action"] == "resolve_effect":
+                # The lease holder resolves. A stale generation raises FencedError and the
+                # request stays pending; a bad choice is recorded as rejected.
+                detail = sup.resolve_effect(payload["key"], payload["choice"], payload.get("note"))
+                status = "applied"
+            else:
+                result = sup.registry.get(r["adapter"]).apply_control(r["action"], payload)
+                status, detail = "applied", str(result)
+        except (KeyError, ResolveRejected, ValueError) as e:
             status, detail = "rejected", str(e)
 
         def _mark(conn, rid=r["id"], status=status, detail=detail):

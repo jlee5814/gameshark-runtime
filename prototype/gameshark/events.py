@@ -27,7 +27,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from gameshark.clock import Clock
-from gameshark.errors import AmbiguousEffect, BlockedEffect, EffectUnavailable
+from gameshark.errors import AmbiguousEffect, BlockedEffect, DeadLetterEffect, EffectUnavailable
 from gameshark.lease import LeaseManager
 from gameshark.lifecycle import CancelToken
 from gameshark.store import write_txn
@@ -108,11 +108,12 @@ class EventRouter:
         self._retry.pop(event_id, None)
         try:
             out = self._dispatch(event)        # may raise CrashInjected or Ambiguous/Blocked
-        except (AmbiguousEffect, BlockedEffect):
+        except (AmbiguousEffect, BlockedEffect, DeadLetterEffect):
             self._set_status(event_id, "dead")   # escalation, do not replay forever
             return "escalated"
         except EffectUnavailable as exc:
-            # The destination is down, not ambiguous: keep the event and try again later.
+            # The destination is down, or refused and is still under the dead-letter limit.
+            # Keep the event and try again later. Do not guess, and do not drop it.
             self._retry[event_id] = time.monotonic() + max(0.0, exc.retry_after)
             return "deferred"
         if isinstance(out, Deferred):
@@ -133,7 +134,7 @@ class EventRouter:
         self._claims.discard(event_id)
         try:
             fn()
-        except (AmbiguousEffect, BlockedEffect):
+        except (AmbiguousEffect, BlockedEffect, DeadLetterEffect):
             self._set_status(event_id, "dead")
             return "escalated"
         except EffectUnavailable as exc:

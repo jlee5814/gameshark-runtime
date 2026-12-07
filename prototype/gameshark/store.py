@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS effects (
     key         TEXT PRIMARY KEY,      -- stable idempotency key
     agent_id    TEXT NOT NULL,
     generation  INTEGER NOT NULL,
-    status      TEXT NOT NULL,         -- pending | done | blocked
+    status      TEXT NOT NULL,         -- pending | done | blocked | dead_letter | abandoned
     external_id TEXT,
     intent      TEXT NOT NULL,         -- JSON, enough to rebuild the effect on recovery
     created     REAL NOT NULL,
@@ -351,6 +351,15 @@ MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     # v0.4: a carried draft waits for its target's receipt.
     "handoffs": [
         ("draft_state", "TEXT"),                        # NULL (no draft) | pending | delivered
+    ],
+    # Operator resolution and the refusal streak. One transaction writes the choice with
+    # the state change; see EffectJournal.resolve.
+    "effects": [
+        ("refusal_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("resolution", "TEXT"),                         # landed | retry | abandon
+        ("resolved_by", "TEXT"),                        # lease owner that committed it
+        ("resolved_at", "REAL"),
+        ("resolution_note", "TEXT"),
     ],
 }
 

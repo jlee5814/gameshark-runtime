@@ -97,7 +97,8 @@ class GameAdapter:
     def teardown(self) -> None:
         self.connected = False
 
-    def _effect(self, match: str, turn: int, responsibility_id: str) -> Effect:
+    def _effect(self, match: str, turn: int, responsibility_id: str,
+                inbox_event_id: str | None = None) -> Effect:
         op_key = f"game:{match}:{turn}"
         intent = {
             "adapter": self.name,
@@ -105,6 +106,8 @@ class GameAdapter:
             "turn": turn,
             "responsibility_id": responsibility_id,
         }
+        if inbox_event_id:
+            intent["inbox_event_id"] = inbox_event_id
         return Effect(
             key=op_key,
             intent=intent,
@@ -115,7 +118,8 @@ class GameAdapter:
         )
 
     def build_effect(self, intent: dict) -> Effect:
-        return self._effect(intent["match"], int(intent["turn"]), intent["responsibility_id"])
+        return self._effect(intent["match"], int(intent["turn"]), intent["responsibility_id"],
+                            intent.get("inbox_event_id"))
 
     def on_event(self, event: dict) -> None:
         assert self.ctx is not None
@@ -127,5 +131,5 @@ class GameAdapter:
         self.ctx.responsibilities.upsert(
             rid, kind="party-support", payload={"match": match}, state="active"
         )
-        eff = self._effect(match, turn, rid)
+        eff = self._effect(match, turn, rid, event["event_id"])
         self.ctx.emit_effect(eff)

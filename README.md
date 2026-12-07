@@ -67,13 +67,17 @@ observation, not a reliability claim.
 |---|---|---|---|
 | Local state commits exactly once; a stale owner commits nothing | yes | every durable write guarded by the lease generation inside its own transaction | one host, one SQLite file. No distributed lease |
 | An external effect lands exactly once | depends on the destination | the destination deduplicates by operation key, or answers a lookup that reads its own writes | a destination with neither: the runtime blocks and escalates instead of guessing. A lookup that lags, with no deduplication, duplicates |
+| A blocked or dead-lettered effect changes only by an operator resolve | yes | one fenced transaction records the lease owner, the time, the choice, and the note with the new state | a stale generation commits nothing. The same choice again is a no-op; a conflicting choice is refused. An ambiguous outcome is never dead-lettered |
 | A stale owner produces no external effect | only where the destination enforces the fence | a fence carried on every request | a destination that ignores it |
 | A model answer commits at most once | yes | the inference journal: reserve, then commit in one fenced transaction | execution is at least once; billing is not exactly once |
 | One surface at a time acts as Stark | yes | the presence generation checked in the same transaction as each surface write | the surface protocol; it says nothing about what an app renders |
 
 The destination rows are tested, limits included: the suite pins the duplicate and the
 false block as documented outcomes, over real HTTP, with `SIGKILL` after the 2xx and while
-the request is in flight. See
+the request is in flight. A blocked or dead-lettered effect is resolved with
+`stark effects resolve` (`--landed`, `--retry`, `--abandon`); a kill during that
+transaction leaves either the old row or the new one. A destination that refuses
+dead-letters instead of retrying forever. Ambiguity still blocks. See
 [Effects over HTTP](prototype/README.md#effects-over-http-the-failure-boundary).
 
 ## Open work
@@ -85,8 +89,11 @@ Reliability gaps come before new companion features. Known and unresolved:
   stay open. Device audio has no automated coverage beyond its state machines.
 - Cloud inference has never run live. Egress gating, auth redaction, and budgets are CI
   tested only.
-- A blocked effect stays blocked. There is no operator workflow to resolve one and no dead
-  letter path for a destination that refuses forever.
+- An event whose capability was revoked stays pending until the grant returns. That inbox
+  case has no dead letter. A retried effect whose capability is revoked stays pending
+  too, and recovery does not send it. A destination that refuses an effect does.
+- A transient destination failure retries for as long as it lasts. Dead letter is only
+  for a rejection, not for an outage.
 - Single host. Lease takeover is tested between processes on one machine.
 
 ## Run
@@ -102,6 +109,8 @@ uv run stark run --notify --inference-url http://127.0.0.1:30000/v1 --model <nam
                                            # serve across restarts; --fake-model for a demo
 uv run stark feed                          # unread updates
 uv run stark doctor --inference-url http://127.0.0.1:30000/v1 --model <name>
+uv run stark effects list --blocked
+uv run stark effects resolve <op_key> --landed|--retry|--abandon --note "why"
 
 uv run python demo.py                      # v0.1 durable core demo (real SIGKILL)
 uv run python demo_v2.py                   # v0.2 PR monitoring across a restart and a revoke
