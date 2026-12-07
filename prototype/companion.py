@@ -5,22 +5,24 @@ the notification effect is retried during recovery. The feed survives restart be
 lives in the same durable database. Each row stays unread until acknowledged, so an
 update delivered while nobody watched the terminal waits instead of scrolling away.
 
-An optional on_new hook (a macOS banner, for example) fires only after a row is newly
-inserted. The row is the source of truth; the banner is best effort and may repeat if the
-process dies between insert and journal outcome.
+An optional on_new hook fires only after a row is newly inserted. It is a listener for
+the process that wrote the row, not the system notification: that notice is inserted in
+the same transaction as the row (gameshark.notices) and posted later by the surface that
+holds presence.
 
 Run the feed view: uv run python companion.py <runtime_db>
 """
 
 from __future__ import annotations
 
-import shutil
 import sqlite3
-import subprocess
 import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
+
+from gameshark.notices import insert_feed
+from gameshark.store import write_txn
 
 
 class Companion:
@@ -29,24 +31,37 @@ class Companion:
     def __init__(self, conn: sqlite3.Connection,
                  on_new: Callable[[dict], None] | None = None,
                  fenced: Callable[[Callable[[sqlite3.Connection], int]], int] | None = None,
+                 agent_id: str | None = None,
                  ) -> None:
         self.conn = conn
         self.on_new = on_new
         # Runs the insert inside the owner's lease guarded transaction, so a worker that
         # lost its lease after checkpointing intent cannot deliver (destination fencing).
         self.fenced = fenced
+        self.agent_id = agent_id
 
     def write(self, op_key: str, repo: str, pr: int, kind: str, event_id: str,
               summary: str, reason: str, fence: int = 0, url: str | None = None) -> str:
-        # Idempotent by op_key; a retried delivery is a no op.
+        # Idempotent by op_key; a retried delivery is a no op. The system notice is the
+        # same transaction, so a committed feed row always has its notice.
+        agent_id = self.agent_id
+
         def _insert(conn: sqlite3.Connection) -> int:
-            return conn.execute(
+            created = time.time()
+            inserted = conn.execute(
                 "INSERT OR IGNORE INTO notifications(op_key, repo, pr, kind, event_id, "
                 "summary, reason, created, url) VALUES(?,?,?,?,?,?,?,?,?)",
-                (op_key, repo, pr, kind, event_id, summary, reason, time.time(), url),
+                (op_key, repo, pr, kind, event_id, summary, reason, created, url),
             ).rowcount
+            if inserted == 1 and agent_id is not None:
+                insert_feed(conn, agent_id, op_key, repo, pr, summary, created)
+            return inserted
 
-        inserted = self.fenced(_insert) if self.fenced else _insert(self.conn)
+        if self.fenced:
+            inserted = self.fenced(_insert)
+        else:
+            with write_txn(self.conn):
+                inserted = _insert(self.conn)
         if inserted == 1 and self.on_new is not None:
             try:
                 self.on_new({"repo": repo, "pr": pr, "kind": kind, "summary": summary,
@@ -90,16 +105,6 @@ class Companion:
                 (now, *ids),
             )
         return cur.rowcount
-
-
-def macos_banner(note: dict) -> None:
-    """Best effort desktop banner through osascript; silent where unavailable."""
-    if sys.platform != "darwin" or not shutil.which("osascript"):
-        return
-    title = f"Stark: {note['repo']}#{note['pr']}"
-    text = note["summary"].replace('"', "'")[:200]
-    script = f'display notification "{text}" with title "{title}"'
-    subprocess.run(["osascript", "-e", script], check=False, timeout=5, capture_output=True)
 
 
 def render(rows: list[sqlite3.Row]) -> str:

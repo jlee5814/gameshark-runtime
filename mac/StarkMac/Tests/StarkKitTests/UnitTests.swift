@@ -306,3 +306,12 @@ extension DraftContinuityTests {
         #expect(!s.canRetryReply)
     }
 }
+
+@Suite struct NoticeGateTests {
+    @Test func onlyTheHolderAsksAndOnlyAFreshAckPosts() {
+        #expect(NoticeGate.mayAck(holdingPresence: true))
+        #expect(!NoticeGate.mayAck(holdingPresence: false))
+        #expect(NoticeGate.shouldPost(replayed: false))
+        #expect(!NoticeGate.shouldPost(replayed: true))
+    }
+}

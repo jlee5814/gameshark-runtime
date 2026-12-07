@@ -116,6 +116,11 @@ supervisor1        effect journal        GitHub (remote)        supervisor2 (res
 | escalation on ambiguity (I4 refinement) | `test_h_ambiguous_blocks_and_escalates` |
 | fencing on durable writes | `test_g_stale_worker_cannot_commit` |
 | destination side fencing | `test_stale_external_effect_rejected_by_destination` |
+| system notice once per committed feed event or reply | `test_feed_event_notifies_once`, `test_reply_notifies_once_and_reconnect_does_not_offer_it` |
+| no duplicate notice after SIGKILL and restart | `test_sigkill_then_restart_notifies_once` |
+| no duplicate notice across a reconnect | `test_reply_notifies_once_and_reconnect_does_not_offer_it` |
+| stale presence_gen cannot authorize a notice | `test_stale_presence_cannot_ack` |
+| only the holding surface is offered a notice across Jack In and Jack Out | `test_only_the_holder_is_offered_a_notice_across_jack_in_and_out` |
 
 ## Acceptance criteria to test
 
@@ -139,6 +144,7 @@ supervisor1        effect journal        GitHub (remote)        supervisor2 (res
 | Stale worker produces no external effect | Yes, in the mock | destination enforces a fence per operation | a real API that ignores fences cannot give this |
 | Ambiguous outcome never guessed | Yes | probe can return an explicit UNKNOWN | a real API may hide ambiguity behind a timeout |
 | Identity and authorization survive restart | Yes | durable SQLite | key custody and secret rotation out of scope |
+| One system notice per committed feed event or reply, offered only to the holding surface | Yes, the notice row and the fenced ack | the OS presents a banner it was asked to show | Notification Center cannot be probed. A crash after the ack and before the system call, a denied permission, Focus, a silent switch, or a phone iOS has suspended can drop that one banner. It is not offered again |
 
 Key correctness point (review issue 3): local fencing stops a stale worker from
 committing **local** state, but a stale worker that already dispatched an external

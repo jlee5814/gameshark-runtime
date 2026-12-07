@@ -62,6 +62,10 @@ process restarts without a second prompt.
   runtime owns, accepted by hand on StarkMac and a physical iPhone for the recorded
   scenarios
   ([architecture/stark-avatar-loadout.md](architecture/stark-avatar-loadout.md#phase-44b-acceptance-physical-iphone-and-starkmac-2026-10-23-to-2026-10-24)).
+  System notifications: the surface holding presence posts one native notification per
+  committed feed row or reply and acknowledges it with a fenced write, so a restart, a
+  reconnect, or a handoff does not post it twice
+  ([architecture/stark-companion.md](architecture/stark-companion.md)).
   Design: [architecture/stark-companion.md](architecture/stark-companion.md),
   app: [mac/StarkMac/README.md](mac/StarkMac/README.md).
 

@@ -160,5 +160,7 @@ To start at login on macOS, a `launchd` agent that runs
 - If `github.read` is revoked locally while an inbox event is pending from a crash, the
   replay raises at start and the daemon refuses to start until the grant returns. The
   event stays pending, not dropped (v0.1 behavior).
-- Desktop banners are best effort and may repeat after a crash; the feed is authoritative.
+- The feed row is the committed event. The surface holding presence posts one system
+  notification for it; see [stark-companion.md](stark-companion.md). `stark run --notify`
+  does not post a second banner.
 - Single host. The lease is a SQLite row, not a distributed lock service.

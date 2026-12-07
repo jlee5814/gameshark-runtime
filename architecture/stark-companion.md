@@ -89,11 +89,14 @@ machinery. Surfaces reach only `stark:main`.
 | `ack_in {handoff_id, presence_gen}` | write | target confirms its arrival |
 | `jack {handoff_id, to: self\|home, presence_gen}` | write | Jack In to the caller, or Jack Out home from the holder |
 | `loadout_set {op_id, override}` | write | pin or clear Stark's avatar loadout (Phase 4.4B, [stark-avatar-loadout.md](stark-avatar-loadout.md)) |
+| `notify_ack {notice_id, presence_gen}` | write | authorize the one system notification for a pending notice (below) |
 
 Pushes (`event` frames with a monotonic `rev`): `presence`, `responsibilities`,
-`messages` (rows after the last seq that session was sent), then `activity`, in that
-order, so a surface never shows Stark idle before his reply arrives. Delivery is at least
-once; the surface merges by seq.
+`messages` (rows after the last seq that session was sent), `notices` (pending system
+notices, and only for the surface that holds presence; every other session gets an empty
+list), then `activity`, in that order, so a surface never shows Stark idle before his
+reply arrives. Delivery of pushes is at least once; the surface merges messages by seq,
+and a notice by its id. A done notice is not pushed again.
 
 Invariants added:
 
@@ -249,10 +252,55 @@ The Phase 4.4B avatar loadout acceptance passed by hand on StarkMac and a physic
 from 2026-10-23 to 2026-10-24 for the recorded scenarios only; see
 [stark-avatar-loadout.md](stark-avatar-loadout.md#phase-44b-acceptance-physical-iphone-and-starkmac-2026-10-23-to-2026-10-24).
 
+## System notifications
+
+When a meaningful event commits, the runtime owes the user one system notification, and
+the surface that holds presence is the only one that may post it. Two events count:
+
+- a companion feed row, the v0.2 monitor's exactly-once record of a meaningful GitHub
+  change (`feed:<op_key>`)
+- an assistant reply in `stark:main` (`reply:stark:main:<seq>`)
+
+The notice row is inserted in the **same transaction** as that event (`system_notices`,
+`gameshark/notices.py`). A crash before the commit leaves neither; a crash after leaves
+both. Restart, recovery, and a second poll do not insert another row. The row stays
+`pending` until `notify_ack`.
+
+`notify_ack` carries `presence_gen` and runs in one transaction with the lease guard and
+`guard_surface_in_txn`. A stale generation, or any surface that does not hold presence,
+is refused and the row stays pending. A repeat ack of a `done` notice returns
+`replayed: true` and changes nothing. While a jack is open the presence row still names
+one surface, and only that surface can ack. After the jack commits, the previous surface
+is stale and the new holder is offered whatever is still pending. A notice acked before
+the jack is not offered to the new holder.
+
+The app posts the OS notification only after an ack that returns `replayed: false`. That
+is the checkpoint before the effect: the authorization is durable before the system call,
+and a stale surface never reaches it. The push and the snapshot may deliver the same
+pending notice more than once; a replayed ack does not post again, including across a
+reconnect and a runtime restart.
+
+What the OS cannot guarantee, and what the runtime will not retry:
+
+- The process dies after the ack commits and before `UNUserNotificationCenter.add`.
+  Retrying could show a second banner, so the notice stays done.
+- The user denies notification permission. The request is not shown, and later granting
+  permission does not replay it.
+- Focus, a mute switch, or the system choosing not to present a banner.
+- The phone is asleep or iOS has suspended Stark Pocket. The runtime has no push
+  provider and no background mode. The notice stays pending until that phone is running
+  and still holds presence, and no other surface posts it in the meantime. If presence
+  has moved, only the new holder is offered it.
+
+`stark run --notify` does not post a banner of its own. The feed remains the record of
+what changed; the notice is the record of what the user was asked to be shown.
+
+Tests: `prototype/tests/test_notices.py`. StarkKit posts through `UserNoticePoster` and
+decides with `NoticeGate` (`mac/StarkMac/Tests`).
+
 ## Not yet built
 
 Bonjour (voice output is built: [stark-voice-output.md](stark-voice-output.md); push to talk
-voice input is built and accepted by hand for the recorded scenarios: [stark-voice-input.md](stark-voice-input.md)), system
-notifications, automatic long term memory (Stark keeps only facts
+voice input is built and accepted by hand for the recorded scenarios: [stark-voice-input.md](stark-voice-input.md)), automatic long term memory (Stark keeps only facts
 the user saves; see [stark-memory.md](stark-memory.md)), a user cancel for a reply in
 flight.

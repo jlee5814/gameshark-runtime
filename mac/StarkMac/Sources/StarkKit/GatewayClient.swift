@@ -210,7 +210,8 @@ public final class GatewayClient: @unchecked Sendable {
 
     private enum Pending {
         case snapshot, sync, send(String), readyOut(String), ackIn(String), jack(String),
-             draftAck(String), retryReply(Int), memoryList, memory(String), loadout(String)
+             draftAck(String), retryReply(Int), memoryList, memory(String), loadout(String),
+             notice(String)
     }
 
     public enum JackDirection: String, Sendable {
@@ -269,6 +270,12 @@ public final class GatewayClient: @unchecked Sendable {
     private var loadoutSent = false
     /// memory_list asked on this connection.
     private var memoryListed = false
+    /// Notice ids already acked on this connection at a presence generation (`id#gen`).
+    /// A fresh ack is the only authorization to post; a replay posts nothing. Cleared when
+    /// the connection drops, so a lost ack is asked again and a done notice comes back replayed.
+    private var noticeSent: Set<String> = []
+    private var noticeById: [String: SystemNotice] = [:]
+    private let poster: (any NoticePosting)?
 
     private struct DraftAttempt {
         var draft: CarriedDraft
@@ -289,8 +296,10 @@ public final class GatewayClient: @unchecked Sendable {
 
     public init(config: ClientConfig,
                 makeTransport: MakeTransport? = nil,
-                onChange: @escaping @Sendable (ClientState) -> Void = { _ in }) {
+                onChange: @escaping @Sendable (ClientState) -> Void = { _ in },
+                poster: (any NoticePosting)? = nil) {
         self.config = config
+        self.poster = poster
         if let makeTransport {
             self.makeTransport = makeTransport
         } else if let device = config.device {
@@ -529,6 +538,8 @@ public final class GatewayClient: @unchecked Sendable {
         memorySent = []
         memoryListed = false
         loadoutSent = false
+        noticeSent = []
+        noticeById = [:]
         haveSnapshot = false
         haveSync = false
         clearActivity()
@@ -690,6 +701,8 @@ public final class GatewayClient: @unchecked Sendable {
                 st.loadout = .standard
                 st.loadoutOp = nil
                 loadoutSent = false
+                noticeSent = []
+                noticeById = [:]
                 st.outbox.removeAll { if case .pending = $0.status { false } else { true } }
             }
             st.identity = w.identity
@@ -742,6 +755,7 @@ public final class GatewayClient: @unchecked Sendable {
             if let m = s.memory { st.memoryInject = m.inject }
             st.loadoutAvailable = s.features?.contains("loadout") == true
             st.loadout = s.loadout ?? .standard
+            considerNotices(s.notices)
             if st.memoryAvailable && !memoryListed {
                 memoryListed = true
                 request("memory_list", .memoryList)
@@ -825,6 +839,11 @@ public final class GatewayClient: @unchecked Sendable {
                 st.loadoutOp = nil
                 loadoutSent = false
             }
+        case .notice(let id):
+            let r = try Wire.decode(Result<NoticeAck>.self, from: body).data
+            if NoticeGate.shouldPost(replayed: r.replayed), let notice = noticeById[id] {
+                poster?.post(notice)
+            }
         }
         if haveSnapshot && haveSync && st.connection != .live {
             st.connection = .live
@@ -905,6 +924,11 @@ public final class GatewayClient: @unchecked Sendable {
             st.lastError = "loadout: \(code)"
         case .snapshot, .sync:
             st.lastError = "\(code): \(message ?? "")"
+        case .notice:
+            // The generation we asked with is spent. A newer snapshot may name a generation
+            // we do hold; the same one is not asked again.
+            if code == "stale_presence" { request("snapshot", .snapshot) }
+            if code == "fenced" || code == "draining" { noticeSent = [] }
         }
         publish()
     }
@@ -942,10 +966,28 @@ public final class GatewayClient: @unchecked Sendable {
             st.memoryInject = p.inject
         case "loadout":
             st.loadout = try Wire.decode(Event<LoadoutState>.self, from: body).data
+        case "notices":
+            considerNotices(try Wire.decode(Event<NoticesPayload>.self, from: body).data.notices)
         default:
             return
         }
         publish()
+    }
+
+    /// Ask to post each notice we have not already acked at this generation. Only the
+    /// holder asks. The post itself waits for a fresh ack.
+    private func considerNotices(_ notices: [SystemNotice]?) {
+        guard let notices, poster != nil,
+              NoticeGate.mayAck(holdingPresence: st.isActiveSurface),
+              let gen = st.presence?.generation else { return }
+        for notice in notices {
+            noticeById[notice.id] = notice
+            let key = "\(notice.id)#\(gen)"
+            guard !noticeSent.contains(key) else { continue }
+            noticeSent.insert(key)
+            request("notify_ack", .notice(notice.id),
+                    ["notice_id": notice.id, "presence_gen": gen])
+        }
     }
 
     /// Nothing the last runtime reported survives a lost session; the next snapshot is the
