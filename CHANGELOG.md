@@ -11,7 +11,11 @@ Versions follow the runtime's own milestones. The package version lives in
   (`architecture/stark-attention.md`). New surface commands `feed`, `feed_ack`,
   `feed_announce`, `attention_set`; a `feed` push; `feed` and `attention` in the
   snapshot; `stark attention`. An update interrupts at most once, only through the
-  surface that holds presence, and never under quiet. The apps are not wired to it yet.
+  surface that holds presence, and never under quiet.
+- Phase 4.5A, client half in StarkKit: `ClientState.feed` and `announcement`, the claim
+  behind `GatewayClient.setInterruptible`, `NoticeMachine` for the spoken line,
+  `ackFeed`, `setAttention`, `quiet(for:)`. It is off until an app turns it on; StarkMac
+  and Stark Pocket are not wired to it yet.
 
 ### Changed
 

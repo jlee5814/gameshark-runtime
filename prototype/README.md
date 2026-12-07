@@ -978,7 +978,7 @@ file. It sends one `GET {base}/models` to the endpoint you name and one ping to 
 that already serves; `--offline` sends nothing. Exit 1 when a check fails. `--json` for
 tools.
 
-## The feed on every surface and an attention budget (Phase 4.5A, runtime half)
+## The feed on every surface and an attention budget (Phase 4.5A)
 
 Design and wire contract: `../architecture/stark-attention.md`. Stark's updates reach
 every surface as a pushed `feed` view, and the runtime decides which may interrupt.
