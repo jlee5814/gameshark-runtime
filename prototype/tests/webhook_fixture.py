@@ -17,6 +17,8 @@ Faults are scripted per POST, first in first out:
     Fault("drop")       apply, then close the socket without an answer
     Fault("status", n)  answer n without applying (503, 429, 400, 307)
 
+`lookup_faults` is the same script for GET, consumed before the lookup route.
+
 `down` answers 503 to every request, lookups included, until it is cleared.
 
 The server lives in the test process and the sender may be a subprocess, so a SIGKILL of
@@ -61,6 +63,7 @@ class WebhookFixture:
         self.deliveries: list[Delivery] = []
         self.requests: list[tuple[str, str, dict[str, str]]] = []
         self.faults: list[Fault] = []
+        self.lookup_faults: list[Fault] = []   # scripted GET answers, consumed first in first out
         self.fences: dict[str, int] = {}
         self.applied = threading.Event()        # a held POST has applied its delivery
         self.release = threading.Event()        # ends every hold
@@ -95,6 +98,11 @@ class WebhookFixture:
             def do_GET(self) -> None:
                 self._note()
                 if self._down():
+                    return
+                with fx._lock:
+                    fault = fx.lookup_faults.pop(0) if fx.lookup_faults else None
+                if fault is not None and fault.kind == "status":
+                    self._json(fault.status, {"error": "scripted"}, fault.headers)
                     return
                 key = urllib.parse.unquote(self.path[len(BASE_PATH) + 1:])
                 if not fx.lookup or not self.path.startswith(BASE_PATH + "/"):

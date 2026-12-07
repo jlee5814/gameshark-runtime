@@ -112,7 +112,8 @@ class PrAdapter:
     def teardown(self) -> None:
         self.connected = False
 
-    def _effect(self, repo: str, pr: int, trigger: str, responsibility_id: str) -> Effect:
+    def _effect(self, repo: str, pr: int, trigger: str, responsibility_id: str,
+                inbox_event_id: str | None = None) -> Effect:
         op_key = f"pr:{repo}:{pr}:{trigger}"
         intent = {
             "adapter": self.name,
@@ -120,7 +121,10 @@ class PrAdapter:
             "pr": pr,
             "trigger": trigger,
             "responsibility_id": responsibility_id,
+            "closes_responsibility": True,
         }
+        if inbox_event_id:
+            intent["inbox_event_id"] = inbox_event_id
         return Effect(
             key=op_key,
             intent=intent,
@@ -134,7 +138,8 @@ class PrAdapter:
 
     def build_effect(self, intent: dict) -> Effect:
         return self._effect(
-            intent["repo"], int(intent["pr"]), intent["trigger"], intent["responsibility_id"]
+            intent["repo"], int(intent["pr"]), intent["trigger"], intent["responsibility_id"],
+            intent.get("inbox_event_id"),
         )
 
     def on_event(self, event: dict) -> None:
@@ -147,7 +152,7 @@ class PrAdapter:
         self.ctx.responsibilities.upsert(
             rid, kind="pr-review", payload={"repo": repo, "pr": pr}, state="active"
         )
-        eff = self._effect(repo, pr, trigger, rid)
+        eff = self._effect(repo, pr, trigger, rid, event["event_id"])
         try:
             self.ctx.emit_effect(eff)
         except AmbiguousEffect:

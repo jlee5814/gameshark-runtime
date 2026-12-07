@@ -3,6 +3,30 @@
 Versions follow the runtime's own milestones. The package version lives in
 `prototype/pyproject.toml`.
 
+## Unreleased
+
+### Added
+
+- `stark effects list` and `stark effects list --blocked` (blocked and dead-lettered rows).
+- `stark effects resolve <op_key> --landed | --retry | --abandon [--note TEXT]`. The choice,
+  the lease owner, the time, and the note commit in the same fenced transaction as the
+  effect's new state. `--landed` marks it done and does not send. `--retry` arms the same
+  operation key for the checkpoint-before-effect path; the destination's dedup still
+  applies. `--abandon` is terminal and is never dispatched, and a duty that owns the
+  effect ends instead of staying open. A stale generation commits nothing. The same choice
+  again is a no-op. A conflicting choice is refused. Resolving a row that is not blocked
+  or dead-lettered is refused.
+- Dead letter. A definitive destination rejection, or N consecutive refusals (default 3,
+  `refusal_limit` on the supervisor), moves the effect to `dead_letter` instead of
+  retrying forever. A transient failure resets that streak. An ambiguous probe still
+  blocks and is never dead-lettered. Dead-lettered effects take the same three resolve
+  choices.
+
+### Changed
+
+- A webhook redirect (3xx) is a definitive refusal. The client still never follows it,
+  and the effect dead-letters on that response instead of retrying it.
+
 ## 0.4.0
 
 The first versioned release. It covers everything on `main` through Phase 4.4B, plus

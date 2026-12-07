@@ -171,11 +171,13 @@ def _work_checks(conn: sqlite3.Connection, agent_id: str, tables: set[str]) -> l
 
     eff = dict(conn.execute("SELECT status, COUNT(*) FROM effects WHERE agent_id=? "
                             "GROUP BY status", (agent_id,)).fetchall())
-    stuck = eff.get("blocked", 0)
+    stuck = eff.get("blocked", 0) + eff.get("dead_letter", 0)
     detail = ", ".join(f"{n} {s}" for s, n in sorted(eff.items())) or "none"
-    if stuck:
+    if eff.get("blocked", 0):
         detail += "; a blocked effect could not be confirmed at its destination and is " \
-                  "never retried without an operator decision"
+                  "never retried without an operator decision (`stark effects resolve`)"
+    if eff.get("dead_letter", 0):
+        detail += "; a dead letter was refused by its destination and takes the same resolve"
     out.append(Check("effects", WARN if stuck else OK, detail))
 
     pending = conn.execute("SELECT COUNT(*) FROM events WHERE status='pending'").fetchone()[0]

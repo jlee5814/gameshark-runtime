@@ -11,10 +11,20 @@ action did not run. A probe returns one of three outcomes:
 - ABSENT: the action is confirmed not landed. Trust this only when the destination is
   authoritative and consistent.
 - UNKNOWN: the destination cannot confirm. The runtime refuses to guess; the effect
-  blocks and the responsibility escalates.
+  blocks and the responsibility escalates. UNKNOWN is never a refusal and never a
+  dead letter.
 
-Safe dispatch on ABSENT is sound only because the mock destination deduplicates by
-operation id (destination side idempotency). The journal does not claim universal
+A destination rejection is EffectRefused. A definitive rejection, or N consecutive
+rejections, moves the row to dead_letter. A transient EffectUnavailable resets that
+streak and leaves the row pending. N defaults to DEFAULT_REFUSAL_LIMIT.
+
+An operator resolves a blocked or dead-lettered row with landed, retry, or abandon.
+The choice, the lease owner, the time, and the note commit in the same fenced
+transaction as the state change. Repeating that choice is a no-op. A different choice
+while that outcome still stands is refused. Resolving anything else is refused.
+
+Safe dispatch on ABSENT is sound only because the destination deduplicates by operation
+id, or answers a lookup that reads its own writes. The journal does not claim universal
 exactly once external execution; see README proven-vs-unproven.
 """
 
@@ -27,9 +37,30 @@ from dataclasses import dataclass
 from enum import Enum
 
 from gameshark.clock import Clock
-from gameshark.errors import AmbiguousEffect, BlockedEffect
+from gameshark.errors import (
+    AmbiguousEffect,
+    BlockedEffect,
+    DeadLetterEffect,
+    EffectRefused,
+    EffectUnavailable,
+    ResolveRejected,
+)
 from gameshark.lease import LeaseManager
 from gameshark.store import write_txn
+
+# A destination that keeps refusing gives up after this many consecutive rejections.
+# A definitive rejection dead-letters on the first one. Transient failures never count.
+DEFAULT_REFUSAL_LIMIT = 3
+
+LANDED, RETRY, ABANDON = "landed", "retry", "abandon"
+CHOICES = frozenset({LANDED, RETRY, ABANDON})
+RESOLVABLE = frozenset({"blocked", "dead_letter"})
+# Status a committed choice still occupies. A later block or dead letter is a new episode.
+HELD = {
+    LANDED: frozenset({"done"}),
+    ABANDON: frozenset({"abandoned"}),
+    RETRY: frozenset({"pending", "done"}),
+}
 
 
 class ProbeKind(Enum):
@@ -66,6 +97,16 @@ class Effect:
     probe: Callable[[], ProbeResult]      # reports FOUND / ABSENT / UNKNOWN
 
 
+def list_effects(conn: sqlite3.Connection, agent_id: str, *,
+                 blocked_only: bool = False) -> list[sqlite3.Row]:
+    """Effect rows for an agent, oldest first. blocked_only is blocked and dead_letter."""
+    sql = "SELECT * FROM effects WHERE agent_id=?"
+    if blocked_only:
+        sql += " AND status IN ('blocked', 'dead_letter')"
+    sql += " ORDER BY created"
+    return conn.execute(sql, (agent_id,)).fetchall()
+
+
 class EffectJournal:
     def __init__(
         self,
@@ -75,13 +116,22 @@ class EffectJournal:
         generation: int,
         clock: Clock,
         crash: Callable[[str], None] | None = None,
+        refusal_limit: int = DEFAULT_REFUSAL_LIMIT,
     ) -> None:
+        if refusal_limit < 1:
+            raise ValueError("refusal_limit must be at least 1")
         self.conn = conn
         self.agent_id = agent_id
         self.lease = lease
         self.generation = generation
         self.clock = clock
+        self.refusal_limit = refusal_limit
         self._crash = crash or (lambda _label: None)
+        # During recover, reconcile runs before replay. A key reconciled this pass must
+        # not be sent or counted again when that replay calls perform_once. Live redelivery
+        # is a later pass and is not suppressed. The supervisor clears both at the end.
+        self.recovering = False
+        self.attempted: set[str] = set()
 
     def _get(self, key: str) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM effects WHERE key=?", (key,)).fetchone()
@@ -105,6 +155,15 @@ class EffectJournal:
                     "generation=?, updated=? WHERE key=?",
                     (status, external_id, self.generation, now, key),
                 )
+            # A retry leaves the inbox event dead so a process without this adapter cannot
+            # replay it. Once the effect actually completes, that escalation is over.
+            if status == "done":
+                event_id = intent.get("inbox_event_id")
+                if event_id:
+                    self.conn.execute(
+                        "UPDATE events SET status='acked' WHERE event_id=? AND status='dead'",
+                        (event_id,),
+                    )
 
     def perform_once(self, eff: Effect) -> str:
         """Perform a consequential effect at most once in observable consequence."""
@@ -114,8 +173,13 @@ class EffectJournal:
         if prior is not None:
             if prior["status"] == "done":
                 return prior["external_id"]            # already done, suppress duplicate
-            if prior["status"] == "blocked":
-                raise BlockedEffect(f"effect {eff.key} is blocked and needs resolution")
+            if prior["status"] == "abandoned":
+                raise BlockedEffect(f"effect {eff.key} was abandoned and will not be dispatched")
+            if prior["status"] in ("blocked", "dead_letter"):
+                raise BlockedEffect(f"effect {eff.key} is {prior['status']} and needs resolution")
+            if self.recovering and prior["status"] == "pending" and eff.key in self.attempted:
+                # Reconcile already tried this recovery. Do not send, and do not count again.
+                raise EffectUnavailable(f"effect {eff.key} already attempted this recovery")
 
         # Checkpoint intent before any external action (I3).
         self._write(eff.key, "pending", eff.intent, None)
@@ -129,17 +193,147 @@ class EffectJournal:
         return external_id
 
     def _reconcile_or_dispatch(self, eff: Effect) -> str:
-        result = eff.probe()
+        try:
+            result = eff.probe()
+        except EffectUnavailable:
+            self._mark_attempt(eff.key)
+            self._clear_streak(eff.key)
+            raise
         if result.kind is ProbeKind.FOUND:
             return result.external_id                  # already landed, adopt its id
         if result.kind is ProbeKind.UNKNOWN:
+            # Ambiguous: block. Do not touch the refusal streak and do not dead-letter.
             self._write(eff.key, "blocked", eff.intent, None)
             raise AmbiguousEffect(f"effect {eff.key} unreconcilable; blocked for escalation")
         # ABSENT: dispatch under the current fence; destination idempotency makes a
         # duplicate dispatch a no op.
-        external_id = eff.do(self.generation)
+        try:
+            external_id = eff.do(self.generation)
+        except EffectRefused as exc:
+            self._mark_attempt(eff.key)
+            self._record_refusal(eff, exc)
+            raise
+        except EffectUnavailable:
+            self._mark_attempt(eff.key)
+            self._clear_streak(eff.key)
+            raise
         self._crash("C_after_remote")
         return external_id
+
+    def _mark_attempt(self, key: str) -> None:
+        if self.recovering:
+            self.attempted.add(key)
+
+    def _clear_streak(self, key: str) -> None:
+        """A transient failure breaks the consecutive-refusal streak. No-op at zero."""
+        row = self._get(key)
+        if row is None or row["refusal_count"] == 0:
+            return
+        now = self.clock.now()
+        with write_txn(self.conn):
+            self.lease.guard_in_txn(self.generation)
+            self.conn.execute(
+                "UPDATE effects SET refusal_count=0, updated=? WHERE key=? AND status='pending'",
+                (now, key),
+            )
+
+    def _record_refusal(self, eff: Effect, exc: EffectRefused) -> None:
+        """Count one rejection. Dead-letter on a definitive rejection or at the limit.
+
+        The count and the status commit together. Under the limit the row stays pending
+        and the refusal propagates as EffectRefused so the event retries.
+        """
+        now = self.clock.now()
+        dead = False
+        with write_txn(self.conn):
+            self.lease.guard_in_txn(self.generation)
+            row = self.conn.execute(
+                "SELECT refusal_count, intent FROM effects WHERE key=?", (eff.key,)
+            ).fetchone()
+            count = int(row["refusal_count"]) + 1
+            dead = bool(exc.definitive or count >= self.refusal_limit)
+            self.conn.execute(
+                "UPDATE effects SET status=?, refusal_count=?, updated=? WHERE key=?",
+                ("dead_letter" if dead else "pending", count, now, eff.key),
+            )
+            if dead:
+                self._responsibility(json.loads(row["intent"]), "blocked", "dead_letter", now)
+        if dead:
+            raise DeadLetterEffect(f"effect {eff.key} refused by its destination")
+
+    def _responsibility(self, intent: dict, state: str, checkpoint: str, now: float) -> None:
+        """Update the duty this effect owns. Call inside the open write transaction.
+
+        Only an intent that says closes_responsibility: a recurring duty (one move inside
+        a standing responsibility) must not end because one of its effects did.
+        """
+        if not intent.get("closes_responsibility"):
+            return
+        rid = intent.get("responsibility_id")
+        if not rid:
+            return
+        self.conn.execute(
+            "UPDATE responsibilities SET state=?, checkpoint=?, updated=? "
+            "WHERE id=? AND agent_id=?",
+            (state, checkpoint, now, rid, self.agent_id),
+        )
+
+    def _ack_inbox(self, intent: dict) -> None:
+        """Mark the escalated inbox event acked. Call inside the open write transaction."""
+        event_id = intent.get("inbox_event_id")
+        if not event_id:
+            return
+        self.conn.execute(
+            "UPDATE events SET status='acked' WHERE event_id=? AND status='dead'",
+            (event_id,),
+        )
+
+    def resolve(self, key: str, choice: str, who: str, note: str | None = None) -> str:
+        """Apply one operator resolution. Return 'applied' or 'noop'.
+
+        One fenced transaction. A stale generation raises FencedError and commits nothing.
+        No external call: landed records the operator's assertion, abandon retires the
+        effect, and retry only arms the row for the normal checkpoint-before-effect path.
+        """
+        if choice not in CHOICES:
+            raise ResolveRejected(f"unknown resolution {choice}")
+        if not who:
+            raise ResolveRejected("resolution needs the lease owner")
+        note = note or None
+        with write_txn(self.conn):
+            self.lease.guard_in_txn(self.generation)
+            row = self.conn.execute("SELECT * FROM effects WHERE key=?", (key,)).fetchone()
+            if row is None or row["agent_id"] != self.agent_id:
+                raise ResolveRejected(f"no effect {key}")
+            prior, status = row["resolution"], row["status"]
+            if prior == choice and status in HELD[choice]:
+                return "noop"
+            if prior is not None and prior != choice and status not in RESOLVABLE:
+                raise ResolveRejected(f"effect {key} was already resolved {prior}")
+            if status not in RESOLVABLE:
+                raise ResolveRejected(f"effect {key} is {status}, not blocked or dead_letter")
+            now = self.clock.now()
+            new_status = {LANDED: "done", ABANDON: "abandoned", RETRY: "pending"}[choice]
+            self.conn.execute(
+                "UPDATE effects SET status=?, resolution=?, resolved_by=?, resolved_at=?, "
+                "resolution_note=?, refusal_count=?, generation=?, updated=? WHERE key=?",
+                (new_status, choice, who, now, note,
+                 0 if choice == RETRY else row["refusal_count"],
+                 self.generation, now, key),
+            )
+            intent = json.loads(row["intent"])
+            if choice == RETRY:
+                self._responsibility(intent, "active", "retry", now)
+            elif choice == LANDED:
+                self._responsibility(intent, "done", "landed", now)
+                self._ack_inbox(intent)
+            else:
+                self._responsibility(intent, "done", "abandoned", now)
+            # Kill here: the transaction has not committed, so recovery sees the old row.
+            self._crash("R_mid_resolve")
+        # Kill here: the resolution is durable and nothing has been dispatched.
+        self._crash("R_after_resolve")
+        return "applied"
 
     def reconcile(self, eff: Effect) -> str | None:
         """Drive one pending effect to a terminal state on recovery.
@@ -149,7 +343,7 @@ class EffectJournal:
         row = self._get(eff.key)
         if row is None or row["status"] == "done":
             return row["external_id"] if row else None
-        if row["status"] == "blocked":
+        if row["status"] in ("blocked", "dead_letter", "abandoned"):
             return None
         try:
             external_id = self._reconcile_or_dispatch(eff)

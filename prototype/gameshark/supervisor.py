@@ -33,8 +33,15 @@ from gameshark.adapters import Adapter, AdapterContext, AdapterRegistry
 from gameshark.authz import GrantStore
 from gameshark.clock import Clock
 from gameshark.conversation import SurfaceConversation
-from gameshark.effects import Effect, EffectJournal
-from gameshark.errors import CrashInjected, Draining, EffectUnavailable, UncommittedOutput
+from gameshark.effects import DEFAULT_REFUSAL_LIMIT, Effect, EffectJournal
+from gameshark.errors import (
+    CrashInjected,
+    DeadLetterEffect,
+    Draining,
+    EffectRefused,
+    EffectUnavailable,
+    UncommittedOutput,
+)
 from gameshark.events import Deferred, EventRouter
 from gameshark.identity import Identity, load_or_create_identity
 from gameshark.inference.executor import InferenceExecutor, InferenceTask
@@ -67,6 +74,7 @@ class AgentSupervisor:
         clock: Clock | None = None,
         crash_at: set[str] | None = None,
         lease_ttl_s: float = 30.0,
+        refusal_limit: int = DEFAULT_REFUSAL_LIMIT,
     ) -> None:
         self.db_path = str(db_path)
         self.agent_id = agent_id
@@ -74,6 +82,7 @@ class AgentSupervisor:
         self.clock = clock or Clock()
         self.crash_at = set(crash_at or ())
         self.lease_ttl_s = lease_ttl_s
+        self.refusal_limit = refusal_limit
 
         self.conn = connect(self.db_path)
         self.identity: Identity = load_or_create_identity(self.conn, agent_id, self.clock)
@@ -216,7 +225,7 @@ class AgentSupervisor:
         )
         self.journal = EffectJournal(
             self.conn, self.agent_id, self.lease, self.generation, self.clock,
-            crash=self._maybe_crash,
+            crash=self._maybe_crash, refusal_limit=self.refusal_limit,
         )
         self.inference = InferenceJournal(
             self.conn, self.agent_id, self.lease, self.generation, self.clock,
@@ -261,8 +270,23 @@ class AgentSupervisor:
         self.grants.revoke(adapter, cap)
 
     # ------------------------------------------------------------------ routing
+    def resolve_effect(self, key: str, choice: str, note: str | None = None) -> str:
+        """Operator resolution under this owner's lease. No external call.
+
+        Returns 'choice:applied' or 'choice:noop'. ResolveRejected when the effect is not
+        awaiting a decision or the choice conflicts with the one already recorded.
+        """
+        assert self.journal is not None
+        outcome = self.journal.resolve(key, choice, who=self.owner_token, note=note)
+        return f"{choice}:{outcome}"
+
     def _dispatch(self, event: dict) -> Deferred | None:
-        adapter = self.registry.get(event["adapter"])
+        try:
+            adapter = self.registry.get(event["adapter"])
+        except KeyError:
+            # This process does not host the adapter. Replay treats PermissionError as
+            # refused: the event stays pending and unexecuted, and start() continues.
+            raise PermissionError(f"{event['adapter']} is not loaded") from None
         out = adapter.on_event(event)
         if isinstance(out, InferenceTask):
             return self._submit_task(event["event_id"], out)
@@ -389,21 +413,39 @@ class AgentSupervisor:
         """
         assert self.journal is not None and self.router is not None
         assert self.inference is not None
-        lost = self.inference.settle_abandoned()
-        reconciled = self._reconcile_pending_effects()
-        replayed = self.router.replay()
-        return {"lost_reservations": [f"{c}#{a}" for c, a in lost],
-                "reconciled_effects": reconciled, "replayed_events": replayed}
+        self.journal.recovering = True
+        try:
+            lost = self.inference.settle_abandoned()
+            reconciled = self._reconcile_pending_effects()
+            replayed = self.router.replay()
+            return {"lost_reservations": [f"{c}#{a}" for c, a in lost],
+                    "reconciled_effects": reconciled, "replayed_events": replayed}
+        finally:
+            self.journal.recovering = False
+            self.journal.attempted.clear()
 
     def _reconcile_pending_effects(self) -> list[str]:
         assert self.journal is not None and self.responsibilities is not None
         outcomes: list[str] = []
         for row in self.journal.pending():
             intent = json.loads(row["intent"])
+            if intent["adapter"] not in self.registry.names():
+                # Armed by an operator retry, or left pending by a crash, for an adapter this
+                # process does not host. Leave it pending for a process that does.
+                outcomes.append(f"{row['key']}:no-adapter")
+                continue
             adapter = self.registry.get(intent["adapter"])
             eff: Effect = adapter.build_effect(intent)
             try:
                 external_id = self.journal.reconcile(eff)
+            except DeadLetterEffect:
+                outcomes.append(f"{row['key']}:dead_letter")
+                continue
+            except EffectRefused:
+                # Under the limit: still pending. Replay of the same recovery does not
+                # count a second refusal (journal.attempted).
+                outcomes.append(f"{row['key']}:refused")
+                continue
             except EffectUnavailable:
                 # The destination is down. Guess nothing and block nothing: the effect
                 # stays pending and its replayed event retries once the destination answers.
@@ -417,8 +459,11 @@ class AgentSupervisor:
                     self.responsibilities.transition(rid, "blocked", checkpoint="ambiguous")
                 outcomes.append(f"{row['key']}:blocked")
             else:
-                # Completed on recovery. The owning responsibility's terminal state is set by
-                # the event replay that follows, which re-runs the adapter handler idempotently.
+                # A retry leaves the inbox event dead, so replay will not close the duty.
+                # An effect that says it owns the duty is closed here; replay still
+                # overwrites the checkpoint when the event is pending.
+                if intent.get("closes_responsibility") and rid is not None:
+                    self.responsibilities.transition(rid, "done", checkpoint="reconciled")
                 outcomes.append(f"{row['key']}:done")
         return outcomes
 

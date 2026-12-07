@@ -3,8 +3,9 @@
 The v0.1 journal was proven against destinations that are SQLite files in the same test.
 This adapter sends the same intent, dispatch, outcome sequence over a socket, where a
 request can land while its answer is lost, and where a destination may or may not
-deduplicate or answer a lookup. No shipped command registers it: `stark.py` stays read
-only, and the tests drive it against a loopback fixture (tests/webhook_fixture.py).
+deduplicate or answer a lookup. No shipped command registers it. `stark effects`
+reads and resolves journal rows and does not send to a receiver. The tests drive the
+adapter against a loopback fixture (tests/webhook_fixture.py).
 
 Wire contract, the receiver's side:
 
@@ -35,11 +36,18 @@ A plain 404 is not proof of absence. Only the body {"found": false} is read as A
 a receiver without the lookup route, declared with lookup by mistake, yields UNKNOWN and
 a block instead of a second delivery.
 
-An outage is not ambiguity. A refused connection, a timeout, a reset, a 5xx, or a 429
-raises EffectUnavailable: the effect stays pending, the event stays unacknowledged, and
-the next attempt reconciles before it sends. Other 4xx answers are definite refusals;
-nothing landed, and they retry on a slow cadence because the journal has no dead letter
-path yet.
+An outage is not ambiguity and not a refusal. A connection that never opened, a timeout,
+a reset, a 408, a 425, a 429, or a 5xx raises EffectUnavailable: the effect stays pending,
+the refusal streak resets, and the next attempt reconciles before it sends.
+
+A refusal is a response that applied nothing and rejected the request. 401, 403, 404,
+405, 410, 422, and every 3xx (redirects are never followed, so the same request cannot
+succeed) are definitive: the effect dead-letters on that attempt. Any other 3xx/4xx
+except 408, 425, 429, and except 409 stale_fence, counts toward the consecutive limit
+and dead-letters at N. 409 stale_fence is a stale owner, not a refusal of the effect.
+
+A lookup that is not a found id, not 404 {"found": false}, and not a transient status
+is UNKNOWN. That blocks. It is never counted as a refusal and never dead-lettered.
 
 Not here: request signing, redirects (never followed), proxies (never read).
 """
@@ -53,13 +61,15 @@ from dataclasses import dataclass
 
 from gameshark.adapters import AdapterContext
 from gameshark.effects import Effect, ProbeResult
-from gameshark.errors import AmbiguousEffect, EffectUnavailable, StaleFenceRejected
+from gameshark.errors import AmbiguousEffect, EffectRefused, EffectUnavailable, StaleFenceRejected
 from gameshark.inference.openai_compat import Connect, Endpoint, default_connect
 
 MAX_BODY = 64 * 1024
 DEFAULT_RETRY_AFTER = 5.0
 MAX_RETRY_AFTER = 300.0
-REFUSED_RETRY_AFTER = 60.0     # a definite 4xx refusal: nothing landed; retry slowly
+REFUSED_RETRY_AFTER = 60.0     # a refusal still under the dead-letter limit
+# The same request cannot succeed later. Anything else that rejects counts toward N.
+DEFINITIVE_STATUS = frozenset({401, 403, 404, 405, 410, 422})
 IDEMPOTENCY_HEADER = "Idempotency-Key"
 FENCE_HEADER = "X-GameShark-Fence"
 
@@ -132,11 +142,16 @@ class WebhookClient:
             return str(ext) if ext else key
         if status == 409 and isinstance(data, dict) and data.get("error") == "stale_fence":
             raise StaleFenceRejected(f"receiver rejected fence {fence} for {key}")
-        if status == 429 or status >= 500:
+        if status in (408, 425, 429) or status >= 500:
             raise EffectUnavailable(f"receiver answered {status} for {key}",
                                     self._retry_after(rh))
-        # 3xx is never followed; 4xx is a refusal. Either way nothing was delivered.
-        raise EffectUnavailable(f"receiver refused {key} with {status}", REFUSED_RETRY_AFTER)
+        if status >= 300:
+            # 3xx is never followed. 4xx (except the transient ones above) applied nothing.
+            definitive = status in DEFINITIVE_STATUS or 300 <= status < 400
+            raise EffectRefused(f"receiver refused {key} with {status}",
+                                definitive=definitive, retry_after=REFUSED_RETRY_AFTER)
+        raise EffectUnavailable(f"receiver answered {status} for {key}",
+                                self._retry_after(rh))
 
     def lookup(self, key: str) -> ProbeResult:
         """Ask the receiver whether key was delivered. Never reads a bare 404 as absent."""
@@ -147,9 +162,10 @@ class WebhookClient:
             return ProbeResult.found(str(data["id"]))
         if status == 404 and isinstance(data, dict) and data.get("found") is False:
             return ProbeResult.absent()
-        if status == 429 or status >= 500:
+        if status in (408, 425, 429) or status >= 500:
             raise EffectUnavailable(f"lookup of {key} answered {status}",
                                     self._retry_after(rh))
+        # A bare 404, a 4xx, a redirect, or an unreadable body is not proof of absence.
         return ProbeResult.unknown()
 
 
@@ -206,10 +222,13 @@ class WebhookAdapter:
         self._never_sent.discard(key)
         return ext
 
-    def _effect(self, topic: str, ref: str, body: dict, rid: str, fresh: bool) -> Effect:
+    def _effect(self, topic: str, ref: str, body: dict, rid: str, fresh: bool,
+                inbox_event_id: str | None = None) -> Effect:
         key = op_key(topic, ref)
         intent = {"adapter": self.name, "topic": topic, "ref": ref, "body": body,
-                  "responsibility_id": rid}
+                  "responsibility_id": rid, "closes_responsibility": True}
+        if inbox_event_id:
+            intent["inbox_event_id"] = inbox_event_id
         return Effect(key=key, intent=intent, required_cap="webhook.deliver",
                       adapter=self.name,
                       do=lambda fence: self._do(key, body, fence),
@@ -219,7 +238,8 @@ class WebhookAdapter:
         """Rebuild a journaled effect on recovery. Its intent already existed, so it is
         never fresh: a receiver that cannot confirm it blocks it."""
         return self._effect(intent["topic"], intent["ref"], intent["body"],
-                            intent["responsibility_id"], fresh=False)
+                            intent["responsibility_id"], fresh=False,
+                            inbox_event_id=intent.get("inbox_event_id"))
 
     def on_event(self, event: dict) -> None:
         assert self.ctx is not None
@@ -235,7 +255,8 @@ class WebhookAdapter:
         fresh = self.ctx.conn.execute(
             "SELECT 1 FROM effects WHERE key=?", (key,)).fetchone() is None
         try:
-            self.ctx.emit_effect(self._effect(topic, ref, body, key, fresh))
+            self.ctx.emit_effect(self._effect(topic, ref, body, key, fresh,
+                                              event["event_id"]))
         except AmbiguousEffect:
             self.ctx.responsibilities.transition(key, "blocked", checkpoint="ambiguous")
             raise

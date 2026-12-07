@@ -57,7 +57,15 @@ CREATE TABLE responsibilities (id TEXT PRIMARY KEY, agent_id TEXT, kind TEXT, st
 CREATE TABLE events (event_id TEXT PRIMARY KEY, adapter TEXT, type TEXT, payload TEXT,
                      status TEXT, delivered_count INTEGER, created REAL);
 CREATE TABLE effects (key TEXT PRIMARY KEY, agent_id TEXT, generation INTEGER, status TEXT,
-                     external_id TEXT, intent TEXT, created REAL, updated REAL);
+                     external_id TEXT, intent TEXT, created REAL, updated REAL,
+                     refusal_count INTEGER NOT NULL DEFAULT 0,  -- consecutive refusals
+                     resolution TEXT,          -- landed | retry | abandon, else NULL
+                     resolved_by TEXT,         -- lease owner that committed the resolution
+                     resolved_at REAL,
+                     resolution_note TEXT);
+-- status: pending | done | blocked | dead_letter | abandoned
+-- refusal_count and the resolution columns are added by the same in-place migration as
+-- the other late columns, so an existing database gains them without losing rows.
 ```
 
 Each remote (`game.db`, `github.db`) keeps its own `moves`/`comments` plus a `fences`
@@ -88,7 +96,25 @@ Effect (journal row):
 ```
 (none) --intent--> pending --outcome--> done
 pending --probe UNKNOWN--> blocked
+pending --definitive refusal, or N consecutive refusals--> dead_letter
+blocked | dead_letter --resolve --landed--> done         (no external call)
+blocked | dead_letter --resolve --retry--> pending       (the next reconcile dispatches)
+blocked | dead_letter --resolve --abandon--> abandoned   (never dispatched)
 ```
+
+N defaults to 3 (`AgentSupervisor(refusal_limit=...)`). A definitive refusal dead-letters
+on the first rejection. `--retry` only arms the row: the same operation key is dispatched
+later by the checkpoint-before-effect path, and the destination's dedup still applies.
+The inbox event stays dead across `--retry`, so a process that does not host the adapter
+cannot replay it; the owner that does hosts it reconciles the pending row. `--landed` and
+`--abandon` send nothing. A duty whose intent sets `closes_responsibility` ends with the
+effect (`done`); a recurring duty does not.
+
+The choice, the lease owner (`resolved_by`), the time, and the note commit in the same
+fenced transaction as the status change. A stale generation commits nothing. Repeating
+the choice while that outcome still stands is a no-op (the first note is kept). A
+different choice then is refused. Resolving a row that is not `blocked` or `dead_letter`
+is refused. A later block or dead letter is a new episode and can be resolved again.
 
 ## Crash recovery sequence (the C case: crash after remote, before local journal)
 
@@ -121,6 +147,16 @@ supervisor1        effect journal        GitHub (remote)        supervisor2 (res
 | escalation on ambiguity (I4 refinement) | `test_h_ambiguous_blocks_and_escalates` |
 | fencing on durable writes | `test_g_stale_worker_cannot_commit` |
 | destination side fencing | `test_stale_external_effect_rejected_by_destination` |
+| operator resolve landed, with no external call | `test_resolve_landed_acks_without_an_external_call` |
+| operator resolve abandon is terminal | `test_resolve_abandon_is_terminal_and_never_dispatches` |
+| operator resolve retry lands once on a deduping receiver | `test_resolve_retry_of_a_dead_letter_dispatches_once` |
+| resolve repeat is a no-op; conflict and non-blocked are refused | `test_resolve_retry_of_a_dead_letter_dispatches_once`, `test_resolve_of_a_non_blocked_effect_is_refused`, `test_resolve_landed_acks_without_an_external_call` |
+| stale lease generation resolve commits nothing | `test_stale_generation_resolve_commits_nothing` |
+| dead letter after N consecutive refusals | `test_dead_letter_after_n_consecutive_refusals` |
+| definitive refusal dead-letters on the first rejection | `test_definitive_refusal_dead_letters_on_the_first_rejection` |
+| ambiguous outcome blocks, never dead-letters | `test_ambiguous_outcome_blocks_rather_than_dead_letters` |
+| SIGKILL mid-resolve is the old row or the new row, and landed/abandon send nothing | `test_sigkill_during_resolve_keeps_old_or_new_and_sends_nothing` |
+| SIGKILL after retry, before dispatch; restart dispatches once | `test_sigkill_after_retry_dispatches_exactly_once` |
 
 ## Acceptance criteria to test
 
@@ -159,11 +195,13 @@ the property does not hold.
   loopback fixtures and, apart from the wire level tests that run on real time, no clock
   beyond an injectable one. v0.2 adds an opt in live GitHub transport; v0.3 adds model
   calls, whose control path stays deterministic.
-- The probe UNKNOWN path blocks and escalates but does not implement an operator
-  resolution workflow; a blocked effect stays blocked.
 - An unauthorized event stays pending (refused, not dropped, not executed), and recovery
-  continues past it; no dead letter queue yet. The same holds for a destination that
-  refuses an effect forever: it retries on a slow cadence and never gives up.
+  continues past it. That inbox case has no dead letter. A destination that refuses an
+  effect does, and an operator resolves a blocked or dead-lettered effect with
+  `stark effects resolve`.
+- A transient destination failure (connection never opened, timeout, reset, 408, 425,
+  429, 5xx) retries and never dead-letters, however long it lasts. An ambiguous probe
+  still blocks and is never turned into a refusal or a dead letter.
 - `git diff` style module hot swap and multi agent ownership are future work.
 
 ## Reproduce
@@ -859,7 +897,8 @@ real destination sits across a socket: a request can land while its answer is lo
 the destination may or may not deduplicate or answer a lookup. `sims/webhook.py` sends the
 same intent, dispatch, outcome sequence over HTTP, and `tests/test_webhook_effect.py`
 drives it against a loopback receiver (`tests/webhook_fixture.py`) whose guarantees are
-switches. No shipped command registers the adapter; `stark.py` stays read only.
+switches. No shipped command registers the adapter. `stark effects` reads and resolves
+journal rows; it does not send to a receiver.
 
 Every request carries `Idempotency-Key: <operation id>`, the same on every attempt, and
 `X-GameShark-Fence: <lease generation>`. The operator states what the receiver does as a
@@ -875,7 +914,7 @@ guessed. What happens after an interrupted delivery depends on the receiver:
 | deduplicates, has lookup | lookup; adopt when found, else send again | exactly once | nothing more |
 | deduplicates, no lookup | send again under the same key | exactly once; the request repeats, the consequence does not | the receiver keeps keys long enough to cover a restart |
 | no deduplication, has lookup | lookup; adopt when found, else send again | exactly once | lookup reads its own writes. A lagging lookup duplicates: `test_a_lagging_lookup_without_dedup_duplicates` pins this |
-| neither | refuse to guess; block and escalate | at most once | an operator to resolve the block. An effect that never left may block too (crash point B) |
+| neither | refuse to guess; block and escalate | at most once | an operator resolves the block with `stark effects resolve`. An effect that never left may block too (crash point B) |
 
 Crash windows covered, each for all four receivers:
 
@@ -887,14 +926,32 @@ Crash windows covered, each for all four receivers:
 | in flight: the receiver applied the request and has not answered | the parent sends `SIGKILL` while the receiver holds its answer | one delivery at the receiver; effect `pending`; the sender never learned it landed |
 | D after the local commit | crash label | effect `done`; event pending |
 
-An outage is not ambiguity. A refused connection, a timeout, a reset, a 5xx, or a 429
-raises `EffectUnavailable`: the effect stays `pending`, the event stays unacknowledged
-with a retry time (`Retry-After` when the receiver sends one), and the next attempt
-reconciles before it sends. Recovery survives a receiver that is down at restart:
-`start()` succeeds, the effect reports `unavailable`, and every other adapter keeps
-working (`test_a_receiver_down_at_restart_does_not_stop_recovery_or_other_duties`). A
-connection that never opened sent nothing, so even the weakest receiver is retried
-without a block, for as long as the process that saw the refusal lives.
+What counts as a refusal, a transient failure, or an ambiguous outcome. The journal never
+infers the class: the adapter raises it, and a lookup that cannot answer is ambiguous.
+
+| Class | What the destination did | What the runtime does |
+|---|---|---|
+| Landed | POST 2xx with an id, or a lookup 200 with an id, or probe FOUND | journal `done`. No further send |
+| Not landed | lookup `404 {"found": false}`, or probe ABSENT, or a deduping receiver with no lookup | send under the same operation key |
+| Transient | connection never opened; timeout, reset, or HTTP error after connect; POST or lookup 408, 425, 429, or 500–599 | stay `pending`. The consecutive-refusal streak resets to 0. Retry after `Retry-After` or the default. Never blocked, never dead-lettered |
+| Stale fence | POST 409 `{"error": "stale_fence"}` | `StaleFenceRejected`. Not a refusal of the effect. The streak is unchanged |
+| Definitive refusal | POST 401, 403, 404, 405, 410, 422, or any 3xx (redirects are never followed, so this client cannot deliver that request) | nothing landed. `dead_letter` on this attempt, whatever N is |
+| Countable refusal | any other POST 4xx, including 400 and a 409 that is not a stale fence | nothing landed. `refusal_count` increments. Under N the row stays `pending` and retries after 60 s. At N it becomes `dead_letter` |
+| Ambiguous | probe UNKNOWN; a lookup that is not 200-with-id, not `404 {"found": false}`, and not a transient status (a bare 404, a 400, a 3xx, an unreadable body) | `blocked`. The streak is not incremented and not treated as a dead letter. The runtime does not guess |
+
+N defaults to 3 and is the supervisor's `refusal_limit`. `--retry` resets the streak.
+Dead-lettered rows appear in `stark effects list` and in `stark effects list --blocked`,
+and they take `--landed`, `--retry`, and `--abandon`.
+
+An outage is not ambiguity. A transient failure raises `EffectUnavailable`: the effect
+stays `pending`, the event stays unacknowledged with a retry time (`Retry-After` when
+the receiver sends one), and the next attempt reconciles before it sends. Recovery
+survives a receiver that is down at restart: `start()` succeeds, the effect reports
+`unavailable`, and every other adapter keeps working
+(`test_a_receiver_down_at_restart_does_not_stop_recovery_or_other_duties`). A connection
+that never opened sent nothing, so even the weakest receiver is retried without a block,
+for as long as the process that saw the closed connection lives. "Connection refused"
+here is a transport failure, not a destination rejection.
 
 Other limits, each pinned by a test:
 
@@ -902,8 +959,8 @@ Other limits, each pinned by a test:
   lookup declared for a receiver that has none blocks on first use with nothing sent.
 - A receiver that ignores the fence cannot stop a stale owner that got past local
   fencing. Deduplication hides the repeat; without it the stale request applies.
-- A definite refusal (4xx) delivered nothing and retries every 60 s. There is no dead
-  letter path and no request signing yet.
+- A countable refusal (a 400) delivers nothing and, under N, retries after 60 s. A
+  definitive refusal dead-letters immediately. There is still no request signing.
 
 ## Handoff fuzz
 

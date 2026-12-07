@@ -32,7 +32,7 @@ class AmbiguousEffect(Exception):
 
 
 class BlockedEffect(Exception):
-    """A previously blocked effect was retried without explicit resolution."""
+    """A blocked, dead-lettered, or abandoned effect was dispatched without resolution."""
 
 
 class EffectUnavailable(Exception):
@@ -48,6 +48,37 @@ class EffectUnavailable(Exception):
     def __init__(self, message: str, retry_after: float = 5.0) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+
+
+class EffectRefused(EffectUnavailable):
+    """The destination rejected this attempt. Nothing landed.
+
+    definitive: the same request cannot succeed later, so the effect dead-letters now.
+    Otherwise the rejection counts toward the consecutive refusal limit and, under that
+    limit, retries like any other EffectUnavailable. A transient failure is not a refusal,
+    and an ambiguous probe is not either.
+    """
+
+    def __init__(self, message: str, *, definitive: bool = False,
+                 retry_after: float = 60.0) -> None:
+        super().__init__(message, retry_after)
+        self.definitive = definitive
+
+
+class DeadLetterEffect(Exception):
+    """The destination refused the effect; it will not be retried until an operator resolves it.
+
+    The effect row is already dead_letter. The inbox escalates the event the way it does for
+    a block, so recovery does not dispatch it again.
+    """
+
+
+class ResolveRejected(ValueError):
+    """An operator resolve was refused.
+
+    The effect is missing, not blocked or dead-lettered, or already resolved with a
+    different choice. A repeated identical choice is not this error: it is a no-op.
+    """
 
 
 class StaleFenceRejected(Exception):

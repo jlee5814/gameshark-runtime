@@ -617,16 +617,19 @@ def _apply_now(args, rid: int) -> int:
             sup = build_supervisor(args.db, args.interval)
             sup.start()
             try:
-                for line in apply_controls(sup):
-                    print(f"applied {line}")
+                lines = apply_controls(sup)
             finally:
                 sup.stop()
                 sup.close()
     except AlreadyRunning:
         print(f"queued request {rid}; the running daemon applies it on its next tick")
+        return 0
     except LeaseDenied as e:
         print(f"queued request {rid}; another host owns Stark ({e})")
-    return 0
+        return 0
+    for line in lines:
+        print(f"applied {line}")
+    return 1 if any(":rejected:" in line for line in lines) else 0
 
 
 def cmd_drafts(args) -> int:
@@ -714,6 +717,45 @@ def cmd_doctor(args) -> int:
     return doctor.exit_code(checks)
 
 
+def cmd_effects(args) -> int:
+    """List effects, or resolve a blocked or dead-lettered one under the lease.
+
+    List is read only. Resolve is a control request: the running daemon applies it, and
+    when nothing is serving this process acquires the lease, applies it, and releases.
+    The recorded actor is that lease owner. No resolution sends anything.
+    """
+    if args.effects_cmd == "list":
+        from gameshark.effects import list_effects
+
+        conn = connect(args.db)
+        try:
+            rows = list_effects(conn, AGENT, blocked_only=args.blocked)
+        finally:
+            conn.close()
+        if not rows:
+            print("no blocked effects" if args.blocked else "no effects")
+            return 0
+        for r in rows:
+            extra = ""
+            if r["resolution"]:
+                extra = f"  resolved {r['resolution']} by {r['resolved_by']}"
+            if r["resolution_note"]:
+                extra += f"  note {r['resolution_note']}"
+            print(f"{r['key']}  {r['status']}  refusals={r['refusal_count']}{extra}")
+        return 0
+
+    choice = "landed" if args.landed else "retry" if args.retry else "abandon"
+    conn = connect(args.db)
+    rid = enqueue_control(conn, AGENT, "runtime", "resolve_effect",
+                          {"key": args.op_key, "choice": choice, "note": args.note})
+    conn.close()
+    if InstanceLock(args.db).held_elsewhere():
+        _poke_daemon(args)
+        print(f"queued resolve {rid}; the running daemon applies it on its next tick")
+        return 0
+    return _apply_now(args, rid)
+
+
 def cmd_feed(args) -> int:
     conn = connect(args.db)
     comp = Companion(conn)
@@ -797,6 +839,21 @@ def build_parser() -> argparse.ArgumentParser:
     j = sub.add_parser("jack", help="move Stark's presence to another surface")
     j.add_argument("surface")
     sub.add_parser("status")
+    eff = sub.add_parser("effects", help="list effects, or resolve a blocked one")
+    esub = eff.add_subparsers(dest="effects_cmd", required=True)
+    el = esub.add_parser("list", help="list effects; --blocked is blocked and dead_letter")
+    el.add_argument("--blocked", action="store_true",
+                    help="only blocked and dead-lettered effects")
+    er = esub.add_parser("resolve", help="resolve one blocked or dead-lettered effect")
+    er.add_argument("op_key")
+    which = er.add_mutually_exclusive_group(required=True)
+    which.add_argument("--landed", action="store_true",
+                       help="the effect happened; mark it done and do not send")
+    which.add_argument("--retry", action="store_true",
+                       help="arm it so the checkpoint-before-effect path sends it again")
+    which.add_argument("--abandon", action="store_true",
+                       help="retire it; it is never sent, and its duty ends")
+    er.add_argument("--note", default=None, help="recorded with the resolution")
     d = sub.add_parser("doctor", help="read only preflight: host, database, token, model")
     d.add_argument("--inference-url", default=os.environ.get("GAMESHARK_INFERENCE_URL"),
                    help="OpenAI compatible base URL to probe with one GET {base}/models")
@@ -840,7 +897,7 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_control(args, args.cmd)
     return {"run": cmd_run, "status": cmd_status, "feed": cmd_feed, "ack": cmd_ack,
             "pair": cmd_pair, "devices": cmd_devices, "drafts": cmd_drafts,
-            "memory": cmd_memory, "loadout": cmd_loadout}[args.cmd](args)
+            "memory": cmd_memory, "loadout": cmd_loadout, "effects": cmd_effects}[args.cmd](args)
 
 
 if __name__ == "__main__":
