@@ -148,6 +148,7 @@ class SurfaceAPI:
             "sync": self._sync,
             "send": self._send,
             "retry_reply": self._retry_reply,
+            "cancel_reply": self._cancel_reply,
             "ready_out": self._ready_out,
             "ack_in": self._ack_in,
             "jack": self._jack,
@@ -301,6 +302,18 @@ class SurfaceAPI:
             sup.presence.guard_surface_in_txn(sess.surface, gen)
         retry, replayed = self.chat.retry(seq)
         return {"conversation_id": cid, "seq": seq, "retry": retry, "replayed": replayed}
+
+    def _cancel_reply(self, sess: Session, msg: dict) -> dict:
+        cid = _conversation(msg)
+        seq = _int(msg, "seq", 0)
+        gen = _int(msg, "presence_gen", 0)
+        sup = self.sup
+        assert sup.presence is not None and sup.inference is not None
+        with write_txn(sup.conn):
+            sup.lease.guard_in_txn(sup.generation)
+            sup.presence.guard_surface_in_txn(sess.surface, gen)
+        cancelled = self.chat.cancel(seq, sup.inference)
+        return {"conversation_id": cid, "seq": seq, "cancelled": cancelled}
 
     def _ready_out(self, sess: Session, msg: dict) -> dict:
         hid = _id(msg, "handoff_id")

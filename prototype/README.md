@@ -116,6 +116,11 @@ supervisor1        effect journal        GitHub (remote)        supervisor2 (res
 | escalation on ambiguity (I4 refinement) | `test_h_ambiguous_blocks_and_escalates` |
 | fencing on durable writes | `test_g_stale_worker_cannot_commit` |
 | destination side fencing | `test_stale_external_effect_rejected_by_destination` |
+| cancel before commit durably transitions call to cancelled | `test_cancel_queued_reply_before_it_starts` |
+| late result after cancel is refused | `test_cancel_active_stream_refuses_late_result` |
+| cancel vs commit race has exactly one winner | `test_cancel_vs_commit_race_has_exactly_one_winner` |
+| stale presence_gen refuses cancel | `test_stale_presence_gen_refuses_cancel` |
+| cancel survives SIGKILL restart | `test_cancel_survives_sigkill_before_provider_returns`, `test_cancel_after_sigkill_mid_provider_refuses_late_commit` |
 
 ## Acceptance criteria to test
 
