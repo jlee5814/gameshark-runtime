@@ -26,6 +26,9 @@ jobs:
       - name: Run tests
         run: uv run pytest -v
 
+      - name: The installed stark command
+        run: uv run stark --db "$RUNNER_TEMP/doctor/runtime.db" doctor --offline
+
   # StarkMac. Not a required check; the required `test` job above is unchanged.
   swift:
     runs-on: macos-15

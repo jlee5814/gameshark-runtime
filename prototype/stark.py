@@ -16,6 +16,9 @@ One prompt assigns a responsibility; the daemon keeps it across restarts.
     uv run python stark.py devices                   # paired devices; `devices revoke <id>`
     uv run python stark.py drafts                    # carried drafts no surface confirmed
     uv run python stark.py memory                    # saved memories; `memory forget <id>`
+    uv run python stark.py doctor                    # read only preflight of this host
+
+Installed, the same commands run as `stark ...` (`uv run stark doctor`).
 
 State lives in ~/.gameshark/runtime.db (override with --db or GAMESHARK_DB). The GitHub
 token comes from GITHUB_TOKEN, else `gh auth token`. Every GitHub call is a GET.
@@ -697,6 +700,20 @@ def cmd_status(args) -> int:
     return 0
 
 
+def cmd_doctor(args) -> int:
+    """Read only preflight: observes the host and the database, repairs nothing."""
+    from gameshark import doctor
+
+    checks = doctor.run_checks(args.db, AGENT, socket_path(args), token_path(args),
+                               args.inference_url, args.model, args.offline)
+    if args.json:
+        print(json.dumps({"checks": [c.as_dict() for c in checks],
+                          "ok": doctor.exit_code(checks) == 0}, indent=2))
+    else:
+        print(doctor.render(checks))
+    return doctor.exit_code(checks)
+
+
 def cmd_feed(args) -> int:
     conn = connect(args.db)
     comp = Companion(conn)
@@ -780,6 +797,15 @@ def build_parser() -> argparse.ArgumentParser:
     j = sub.add_parser("jack", help="move Stark's presence to another surface")
     j.add_argument("surface")
     sub.add_parser("status")
+    d = sub.add_parser("doctor", help="read only preflight: host, database, token, model")
+    d.add_argument("--inference-url", default=os.environ.get("GAMESHARK_INFERENCE_URL"),
+                   help="OpenAI compatible base URL to probe with one GET {base}/models")
+    d.add_argument("--model", default=os.environ.get("GAMESHARK_INFERENCE_MODEL", "default"))
+    d.add_argument("--socket", type=Path, default=None, help="gateway socket path")
+    d.add_argument("--token", type=Path, default=None, help="gateway token file")
+    d.add_argument("--offline", action="store_true",
+                   help="send nothing: skip the model probe and the daemon ping")
+    d.add_argument("--json", action="store_true", help="machine readable output")
     f = sub.add_parser("feed")
     f.add_argument("--all", action="store_true")
     a = sub.add_parser("ack")
@@ -807,6 +833,8 @@ def main(argv: list[str] | None = None) -> int:
         if chat_spec(args).history_budget < persona_floor():
             ap.error("--context-window leaves no room for Stark's persona and a message; "
                      "raise it or lower --max-tokens or --memory-budget")
+    if args.cmd == "doctor":
+        return cmd_doctor(args)               # before anything creates a file
     args.db.parent.mkdir(parents=True, exist_ok=True)
     if args.cmd in ("watch", "unwatch", "resume", "jack"):
         return cmd_control(args, args.cmd)
