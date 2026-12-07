@@ -1,10 +1,9 @@
 # Stark speaks up: the feed on every surface and an attention budget (Phase 4.5A)
 
-Status: the runtime half is implemented and tested. The client half is written in
-StarkKit (decode, the claim, the spoken line) and tested against a fake runtime and the
-real one, but it is off until an app turns it on: StarkMac and Stark Pocket draw no feed
-and never claim, so they behave as before. Nothing here has been accepted by hand on a
-device.
+Status: implemented and tested in CI on all three layers. The runtime decides; StarkKit
+decodes, claims, and speaks; StarkMac and Stark Pocket are wired with a badge, a list,
+Mark All Read, and a quiet control. Nothing here has been accepted by hand on a device:
+no one has heard the line or seen the views. The steps are under Acceptance below.
 
 ## Goal
 
@@ -110,8 +109,8 @@ queue, so a running daemon applies them under its lease.
 
 ## What a surface must do
 
-This is the whole client side rule set. StarkKit implements rules 2 to 4 (next section);
-rules 1 and 5 need views the apps do not have yet.
+This is the whole client side rule set. StarkKit implements rules 2 to 4 and the apps
+implement rules 1 and 5 (next two sections).
 
 1. Render `feed.unread` and `feed.urgent` wherever Stark is drawn. Any surface may show
    the list.
@@ -151,11 +150,49 @@ The Swift half lives in `mac/StarkMac/Sources/StarkKit`, shared by both apps.
   A mode change refused as `fenced` or `draining` stays pending and goes out again under
   the same `op_id`.
 
-To turn it on, an app forwards `SpeechCoordinator.canAnnounce` to
-`GatewayClient.setInterruptible` after `voice.observe(_:)` and after every call that
-changes mute, listening, or suspension (`StarkModel.apply` in StarkMac, `PocketModel` in
-Stark Pocket). If the two disagree for a moment, the claim is made and the line is
-dropped: silence, never a repeat.
+To turn it on, an app sets `SpeechCoordinator.onCanAnnounce` to hand each value to
+`GatewayClient.setInterruptible`. The coordinator calls it whenever `canAnnounce`
+changes, whatever changed it: presence, mute, the microphone, or leaving the screen. If
+the two disagree for a moment, the claim is made and the line is dropped: silence, never
+a repeat.
+
+## The apps
+
+Both apps do the same four things and decide nothing.
+
+- **The gate.** `StarkModel.init` and `PocketModel.init` set `voice.onCanAnnounce`.
+  Stark Pocket also hands the current value to each new client, which starts unable.
+- **The badge.** The unread count sits on Stark himself, red when something urgent
+  waits, and beside a bell in the chat card's header (StarkMac) or the toolbar (Stark
+  Pocket). A ghost surface shows it too.
+- **The list.** The bell opens the unread updates, newest first: where each came from,
+  when, the summary as plain text, and a link out when the update has an https page.
+  Mark All Read is offered only where Stark is.
+- **The mode.** Everything, Urgent only, Quiet, and Quiet for 1 or 8 hours. Choosing a
+  mode ends a timed quiet. Any surface may set it.
+
+Stop and a tap on Stark silence an update as they silence a reply
+(`SpeechCoordinator.isSpeaking`). Hearing an update does not mark it read.
+
+StarkMac's demo channel gained `starkctl updates open|close`, `starkctl ack`, and
+`starkctl attention all|urgent|quiet|SECONDS`. Its `states.log` line gained
+`feed=UNREAD/URGENT`, with `/speaking` while an update is read aloud, and `uview=`.
+
+## Acceptance
+
+Not done. On a Mac with the runtime, StarkMac, and a paired iPhone:
+
+1. Watch a pull request and let a check fail. StarkMac says one line, such as
+   `widget 42: CI test concluded failure.`, and the badge shows 1 in red on both devices.
+2. Quit and relaunch StarkMac. He says nothing; the badge is still there.
+3. Let an approval arrive. No sound under Urgent only; the badge counts 2.
+4. Jack In on the iPhone, fail another check, and hear it on the phone only.
+5. Choose Quiet for 1 Hour on either device and fail a check. No sound anywhere, and no
+   banner; the list still grows.
+6. End the quiet, mute the phone's voice, and fail a check. No sound on either device.
+   Unmute within 15 minutes and the phone says it then; later, it never does.
+7. Mark All Read where Stark is. Both badges clear. On the other device the button is
+   disabled.
 
 ## Code
 
@@ -164,6 +201,8 @@ dropped: silence, never a repeat.
 | `mac/StarkMac/Sources/StarkKit/Feed.swift` | `FeedItem`, `FeedView`, `AttentionState`, `Announcement`, `FeedText` |
 | `mac/StarkMac/Sources/StarkKit/GatewayClient.swift` | feed state, the claim (`setInterruptible`, `claimOffers`), `ackFeed`, `setAttention`, `quiet(for:)` |
 | `mac/StarkMac/Sources/StarkKit/Speech/NoticeMachine.swift` | when a claimed update is spoken; `SpeechCoordinator` runs it and reports `canAnnounce` |
+| `mac/StarkMac/Sources/StarkMac/FeedPanel.swift`, `StarkModel.swift`, `CompanionView.swift` | StarkMac's gate, badge, list, and mode menu |
+| `ios/StarkPocket/Sources/PocketModel.swift`, `Views.swift` | Stark Pocket's gate (`PocketFeedClient`), badge, and Updates sheet |
 | `prototype/gameshark/attention.py` | `priority_of`, `decide_in_txn`, `AttentionStore` (`set`, `view`, `ack`, `announce`) |
 | `prototype/companion.py` | each new feed row records its decision in the insert's transaction; the banner hook hears it |
 | `prototype/gameshark/store.py` | tables `attention`, `attention_ops`; additive columns on `notifications` |
@@ -183,7 +222,7 @@ decision recorded and never interrupt; they still count by kind.
   monitor, journal, and gateway to a headless Mac and a paired phone; the same view on
   every surface; only the holder claims; quiet from a ghost surface; a jack between two
   updates; acknowledgement; schema checks; restart; the operator CLI.
-- `mac/StarkMac/Tests/StarkKitTests/FeedTests.swift` (32): decoding a view copied from a
+- `mac/StarkMac/Tests/StarkKitTests/FeedTests.swift` (35): decoding a view copied from a
   real runtime; the spoken line never carrying `summary`; `NoticeMachine` alone and
   through `SpeechCoordinator` (once, after a reply, replaced by a reply, dropped when
   muted, ghost, or listening); the client against a fake runtime (no claim by default,
@@ -193,6 +232,11 @@ decision recorded and never interrupt; they still count by kind.
   Swift client against `stark run`, with the real monitor filing a failed check and an
   approval. One claim, nothing in the conversation, nothing offered again after a
   restart, then acknowledgement and a timed quiet. CI's `swift` job runs it.
+- `ios/StarkPocket/Tests/StarkPocketTests.swift`, `PocketFeedTests` (4): the gate reaches
+  the client on presence, mute, and leaving the screen; a claimed update is spoken once
+  and is not a row; marking read needs Stark here and the mode does not; an older
+  runtime shows no feed.
+- The views themselves have no tests. CI proves they compile.
 
 ## Known limitations
 
@@ -209,8 +253,10 @@ decision recorded and never interrupt; they still count by kind.
   the sound loses that interruption. The update stays unread.
 - **`stark ack` on the CLI is not fenced by presence**; it predates this phase and is
   unchanged.
-- **The apps are not wired.** No badge, no list, no quiet control, and neither app calls
-  `setInterruptible`, so nothing is spoken. Until they are, the only visible change is
-  that banners stay silent under quiet.
-- **The Swift half has run only in CI.** It was written without a local compiler and has
-  never driven a real speaker.
+- **Nothing was accepted on a device.** The Swift code was written without a local
+  compiler. CI built it and ran its tests; no one has heard the line through a real
+  speaker or looked at the badge, the list, or the menu.
+- **A banner and a spoken line can coincide.** `stark run --notify` still posts a macOS
+  banner for an update StarkMac also says aloud.
+- **The list shows unread updates only**, at most the newest 50, and marks all of them
+  read at once. There is no per update dismissal in the apps.

@@ -14,8 +14,11 @@ Versions follow the runtime's own milestones. The package version lives in
   surface that holds presence, and never under quiet.
 - Phase 4.5A, client half in StarkKit: `ClientState.feed` and `announcement`, the claim
   behind `GatewayClient.setInterruptible`, `NoticeMachine` for the spoken line,
-  `ackFeed`, `setAttention`, `quiet(for:)`. It is off until an app turns it on; StarkMac
-  and Stark Pocket are not wired to it yet.
+  `ackFeed`, `setAttention`, `quiet(for:)`. The claim is off until an app turns it on.
+- Phase 4.5A in StarkMac and Stark Pocket: Stark says a claimed update once on the
+  device he is on; an unread badge on Stark and beside a bell; a list of unread updates
+  with Mark All Read; Everything, Urgent only, Quiet, and a timed quiet. `starkctl`
+  gained `updates`, `ack`, and `attention`. Not yet accepted on a device.
 
 ### Changed
 
