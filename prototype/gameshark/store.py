@@ -318,6 +318,29 @@ CREATE TABLE IF NOT EXISTS loadout_ops (
     created          REAL NOT NULL,
     PRIMARY KEY (agent_id, op_id)
 );
+
+-- Phase 4.5A: how much of Stark's feed may interrupt the operator. One row per identity;
+-- no row means the default mode. quiet_until is an absolute time, so a timed quiet ends
+-- on schedule across restarts.
+CREATE TABLE IF NOT EXISTS attention (
+    agent_id    TEXT PRIMARY KEY,
+    mode        TEXT NOT NULL,             -- all | urgent | quiet
+    quiet_until REAL,                      -- NULL, or nothing interrupts before this time
+    surface     TEXT,
+    updated     REAL NOT NULL,
+    generation  INTEGER NOT NULL           -- lease generation of the last write
+);
+
+-- Attention writes, deduplicated by the client chosen op_id so a resend lands once and a
+-- resent timed quiet never extends its deadline.
+CREATE TABLE IF NOT EXISTS attention_ops (
+    agent_id TEXT NOT NULL,
+    op_id    TEXT NOT NULL,
+    request  TEXT NOT NULL,                -- JSON of the request, to refuse a reused id
+    surface  TEXT NOT NULL,
+    created  REAL NOT NULL,
+    PRIMARY KEY (agent_id, op_id)
+);
 """
 
 # Columns added after a table first shipped. Applied idempotently so a v0.1 or early v0.2
@@ -342,6 +365,15 @@ MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     "notifications": [
         ("url", "TEXT"),
         ("read_at", "REAL"),
+        # Phase 4.5A: decided once, in the insert's own transaction. A row from before the
+        # phase has NULL here and never interrupts.
+        ("priority", "TEXT"),                           # urgent | normal
+        ("attention", "TEXT"),                          # interrupt | wait
+        ("announce_by", "REAL"),                        # the offer to interrupt lapses then
+        ("announced_at", "REAL"),                       # set once, by the surface that spoke up
+        ("announced_surface", "TEXT"),
+        ("announced_gen", "INTEGER"),                   # presence generation of that surface
+        ("announced_op", "TEXT"),                       # its op_id, so a resend gets the same answer
     ],
     # v0.3 step 6: the answer's finish reason, so a replayed call can still be judged
     # complete or truncated before anything acts on it.
