@@ -227,6 +227,36 @@ class StarkChatAdapter:
         ctx.submit_event(reply_event(seq, n))
         return n, False
 
+    def cancel(self, seq: int, journal) -> bool:
+        """Cancel a pending or in-flight reply. Return whether the call was cancelled.
+
+        Only a reply in queued, thinking, or waiting state can be cancelled. A done or
+        failed reply cannot be cancelled. The cancel durably transitions the call to
+        cancelled state if it is pending; a call already committed stays committed.
+        """
+        ctx = self.ctx
+        assert ctx is not None
+        if self.unanswered() != seq:
+            raise ValueError(f"message {seq} is not unanswered")
+        attempts = self._attempts(seq)
+        newest = attempts[-1] if attempts else None
+        if newest is None:
+            raise ValueError(f"message {seq} has no reply to cancel")
+        if newest[1] in ("acked", "dead"):
+            raise ValueError(f"message {seq} reply is already finished")
+        retry = newest[0]
+        call_id = call_id_for(seq, retry)
+        # Cancel the call durably. If it was pending, it becomes cancelled; if it was
+        # already committed, the cancel returns False and we leave it alone.
+        cancelled = journal.cancel(call_id)
+        if cancelled:
+            self.waiting = None
+            if self.pending == call_id:
+                self.pending = None
+        # The call_id stays cancelled across restart (R9). Once its event acks, retry()
+        # starts the next numbered call; this one is never rerun.
+        return cancelled
+
     def ensure_reply(self) -> str | None:
         """Submit the reply event for an unanswered head row once per process."""
         ctx = self.ctx

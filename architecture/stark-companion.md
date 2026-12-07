@@ -85,6 +85,7 @@ machinery. Surfaces reach only `stark:main`.
 | `sync {conversation_id, after_seq}` | read | rows after seq, 500 per page |
 | `send {client_msg_id, conversation_id, text, presence_gen}` | write | `SurfaceConversation.submit`, then the reply event |
 | `retry_reply {conversation_id, seq, presence_gen}` | write | answer a failed reply again (Phase 4.1) |
+| `cancel_reply {conversation_id, seq, presence_gen}` | write | cancel a pending or in-flight reply (Phase 4.1) |
 | `ready_out {handoff_id, draft, presence_gen}` | write | source confirms its exit |
 | `ack_in {handoff_id, presence_gen}` | write | target confirms its arrival |
 | `jack {handoff_id, to: self\|home, presence_gen}` | write | Jack In to the caller, or Jack Out home from the holder |
@@ -249,10 +250,40 @@ The Phase 4.4B avatar loadout acceptance passed by hand on StarkMac and a physic
 from 2026-10-23 to 2026-10-24 for the recorded scenarios only; see
 [stark-avatar-loadout.md](stark-avatar-loadout.md#phase-44b-acceptance-physical-iphone-and-starkmac-2026-10-23-to-2026-10-24).
 
+## Cancel reply (Phase 4.1)
+
+The user can cancel a pending or in-flight reply from any surface that holds presence.
+`cancel_reply {conversation_id, seq, presence_gen}` is a fenced write command like
+`retry_reply`: it carries the caller's presence generation and commits a cancelled state
+through the journal inside one lease-guarded, presence-guarded transaction.
+
+Mechanism. The command calls `InferenceJournal.cancel(call_id)`, which durably transitions
+a pending call to cancelled. A model result that arrives after the cancel is refused at
+commit with `CallCancelled`, so no answer built on a cancelled call ever lands. A cancel
+racing a commit has exactly one winner: the journal's fenced write serializes them through
+SQLite's write lock, so either the commit lands first and the cancel returns False (the
+answer stays), or the cancel lands first and the commit sees `status=cancelled` and refuses.
+
+A cancelled call stays cancelled after SIGKILL: the status row survives restart, and
+replay of the owner's event sees the call cancelled and raises `CallCancelled` instead of
+rerunning that call_id. The event then acks and the reply view is `failed` with error
+`CallCancelled`. `retry_reply` starts the next numbered call (`call:stark:main:<seq>:r<n>`),
+a new call_id; the cancelled one is never rerun. A retry sent while the cancelled event is
+still pending is refused, the same as a retry of a reply that has not failed. A resend of
+the retry finds the same `r<n>`. A cancel from a stale presence generation is refused
+before any write, like other stale presence writes.
+
+A kill during the provider call, before any cancel, leaves the call pending. The successor
+settles that reservation lost and replays the event as the next attempt. A cancel that
+lands after that restart and before the new attempt commits refuses the late result at
+commit: one winner, no assistant row, status `cancelled`.
+
+Tests. `tests/test_cancel_reply.py` covers cancel before commit, late result refused after
+cancel, cancel vs commit race, stale presence_gen refused, cancel surviving a real
+SIGKILL, a cancel after a SIGKILL mid-call refusing the successor's commit, and a retry
+after that cancel.
+
 ## Not yet built
 
-Bonjour (voice output is built: [stark-voice-output.md](stark-voice-output.md); push to talk
-voice input is built and accepted by hand for the recorded scenarios: [stark-voice-input.md](stark-voice-input.md)), system
-notifications, automatic long term memory (Stark keeps only facts
-the user saves; see [stark-memory.md](stark-memory.md)), a user cancel for a reply in
-flight.
+Bonjour, system notifications, automatic long term memory (Stark keeps only facts
+the user saves; see [stark-memory.md](stark-memory.md)).
