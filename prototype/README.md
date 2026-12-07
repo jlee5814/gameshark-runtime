@@ -223,6 +223,9 @@ uv run pytest -v tests/test_chat_failover.py
 # the read only preflight
 uv run stark doctor
 
+# the feed and the attention budget: one interruption per update, by the holder only
+uv run pytest -v tests/test_attention.py tests/test_attention_gateway.py
+
 # individual critical tests
 uv run pytest -v tests/test_recovery.py::test_real_subprocess_kill_then_recover
 uv run pytest -v tests/test_recovery.py::test_c_crash_after_remote_before_journal
@@ -974,6 +977,30 @@ opens an existing database read only, so it applies no schema and changes no byt
 file. It sends one `GET {base}/models` to the endpoint you name and one ping to a daemon
 that already serves; `--offline` sends nothing. Exit 1 when a check fails. `--json` for
 tools.
+
+## The feed on every surface and an attention budget (Phase 4.5A, runtime half)
+
+Design and wire contract: `../architecture/stark-attention.md`. Stark's updates reach
+every surface as a pushed `feed` view, and the runtime decides which may interrupt.
+
+```
+uv run stark attention                 (what may interrupt now)
+uv run stark attention quiet --for 2h  (a timed quiet over the standing mode)
+uv run stark attention all|urgent|quiet
+```
+
+- Priority is fixed per kind: `ci_failure`, `change_request`, and `system` are urgent.
+  The mode (`all`, `urgent` by default, `quiet`) decides which priorities may interrupt.
+  The decision is stored on the update's row in the transaction that inserts it.
+- Only the surface holding presence may claim an interruption (`feed_announce`), never
+  while a jack is open, never under quiet, and never after the offer lapsed (15 minutes).
+  The claim is durable, so an update interrupts at most once on any device.
+- `feed_ack` is fenced by presence like `send`; `attention_set` only by the lease like
+  `loadout_set`. Nothing leaves the feed until it is acknowledged.
+- Updates never enter the conversation and start no inference.
+- StarkMac and Stark Pocket do not use any of this yet. They ignore the new push and
+  fields. A banner (`--notify`) now stays silent under quiet; nothing else changes for
+  them.
 
 ## Actual test results
 

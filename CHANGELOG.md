@@ -3,6 +3,20 @@
 Versions follow the runtime's own milestones. The package version lives in
 `prototype/pyproject.toml`.
 
+## Unreleased
+
+### Added
+
+- Phase 4.5A, runtime half: Stark's feed on every surface and an attention budget
+  (`architecture/stark-attention.md`). New surface commands `feed`, `feed_ack`,
+  `feed_announce`, `attention_set`; a `feed` push; `feed` and `attention` in the
+  snapshot; `stark attention`. An update interrupts at most once, only through the
+  surface that holds presence, and never under quiet. The apps are not wired to it yet.
+
+### Changed
+
+- A banner from `stark run --notify` stays silent while the mode is quiet.
+
 ## 0.4.0
 
 The first versioned release. It covers everything on `main` through Phase 4.4B, plus
@@ -44,6 +58,8 @@ the hardening below.
 
 ### Fixed
 
+- An editable install copied `stark.py` into site-packages, so the `stark` command kept
+  running old code after an edit. The install now copies nothing.
 - Restart no longer raises when a pending event's capability was revoked after the event
   was accepted. The event stays pending and unexecuted, and every other duty recovers.
   Before, one such event made every start fail until the grant was restored.
