@@ -1,10 +1,15 @@
-# GameShark Runtime v0.2 (prototype)
+# GameShark Runtime: the Python implementation
 
-A clean room, deterministic prototype that proves an agent named Stark can lose his
-process, restart from durable SQLite records, recover his responsibilities, and resume
-cross environment work without silently losing commitments or duplicating externally
-observable effects. v0.2 adds a real, read only GitHub monitoring responsibility that
-survives restarts without new prompts. No LLM, no game client.
+A clean room runtime that proves an agent named Stark can lose his process, restart from
+durable SQLite records, recover his responsibilities, and resume cross environment work
+without silently losing commitments or duplicating externally observable effects.
+
+This file follows the order the runtime was built in, and each section says what it
+added. The kernel (v0.1) and the GitHub monitor (v0.2) are deterministic and use no
+model. The inference router (v0.3) and the companion (v0.4) sit on top; the layer map and
+the current status are in the [root README](../README.md). Sections written for an early
+version describe that version: where one says no router or no HTTP provider exists yet,
+a later section adds it.
 
 Design sources: `../architecture/agent-supervisor.md`, `../architecture/continuity-invariants.md`.
 
@@ -135,8 +140,8 @@ supervisor1        effect journal        GitHub (remote)        supervisor2 (res
 | Property | Proven here | Assumption it rests on | Unproven for real apps |
 |---|---|---|---|
 | Local state exactly once | Yes, fencing on every durable write | single SQLite writer, atomic `BEGIN IMMEDIATE` | multi host needs a real lease service |
-| External effect exactly once (consequence) | Yes, in the mock | destination deduplicates by operation id OR a reliable probe | a real API may lack idempotency keys or a probe |
-| Stale worker produces no external effect | Yes, in the mock | destination enforces a fence per operation | a real API that ignores fences cannot give this |
+| External effect exactly once (consequence) | Yes, in the mock and over HTTP against a loopback receiver | destination deduplicates by operation id OR a lookup that reads its own writes | a real API may lack both; then the runtime blocks instead of guessing ([boundary](#effects-over-http-the-failure-boundary)) |
+| Stale worker produces no external effect | Yes, in the mock and over HTTP | destination enforces a fence per operation | a real API that ignores fences cannot give this; pinned by a test |
 | Ambiguous outcome never guessed | Yes | probe can return an explicit UNKNOWN | a real API may hide ambiguity behind a timeout |
 | Identity and authorization survive restart | Yes | durable SQLite | key custody and secret rotation out of scope |
 
@@ -150,21 +155,22 @@ the property does not hold.
 ## Known limitations
 
 - Single host, single SQLite file. No distributed consensus; the lease is local.
-- Determinism by design: tests use no real network and no clocks beyond an injectable one;
-  no LLM. v0.2 adds an opt in live GitHub transport.
+- Determinism by design: the kernel uses no model, and tests use no network beyond
+  loopback fixtures and, apart from the wire level tests that run on real time, no clock
+  beyond an injectable one. v0.2 adds an opt in live GitHub transport; v0.3 adds model
+  calls, whose control path stays deterministic.
 - The probe UNKNOWN path blocks and escalates but does not implement an operator
   resolution workflow; a blocked effect stays blocked.
-- An unauthorized event stays pending (refused, not dropped, not executed); no dead
-  letter queue yet.
+- An unauthorized event stays pending (refused, not dropped, not executed), and recovery
+  continues past it; no dead letter queue yet. The same holds for a destination that
+  refuses an effect forever: it retries on a slow cadence and never gives up.
 - `git diff` style module hot swap and multi agent ownership are future work.
 
 ## Reproduce
 
 ```sh
-cd /Users/jaebonglee/Projects/gameshark-research/prototype
-uv venv --python 3.13
-uv pip install pytest
-uv run pytest -v                 # all 365 tests (v0.1, v0.2, fencing, draining, expiry, v0.3 steps 1 to 7)
+cd prototype                     # uv creates the environment on first use
+uv run pytest -v                 # the full suite: kernel, monitor, router, companion
 uv run python demo.py            # v0.1 narrated Stark run with a real SIGKILL
 uv run python demo_v2.py         # v0.2 PR monitoring across a real SIGKILL and a revoke
 uv run python companion.py <runtime_db>   # render the companion feed for a run
@@ -203,6 +209,19 @@ uv run pytest -v tests/test_inference_executor.py tests/test_daemon_inference.py
 
 # live acceptance harness (deterministic); the live run itself is opt in, see step 7
 uv run pytest -v tests/test_live_harness.py
+
+# the effect journal over real HTTP: receiver classes, SIGKILL after the 2xx and mid request
+uv run pytest -v tests/test_webhook_effect.py
+
+# seeded fuzz of the handoff state machine, and of the surface protocol on the wire
+uv run pytest -v tests/test_presence_fuzz.py tests/test_gateway_fuzz.py
+GAMESHARK_FUZZ_SEEDS=0-499 GAMESHARK_FUZZ_STEPS=1000 uv run pytest -q tests/test_presence_fuzz.py
+
+# replies at the surface under 429, 5xx, cut streams, and a local to cloud switch
+uv run pytest -v tests/test_chat_failover.py
+
+# the read only preflight
+uv run stark doctor
 
 # individual critical tests
 uv run pytest -v tests/test_recovery.py::test_real_subprocess_kill_then_recover
@@ -833,7 +852,133 @@ uv run python stark.py memory forget mem-...
 - Durable grants `memory.write` and `memory.inject` (adapter `memory`) switch saving and
   injection off without deleting anything.
 
+## Effects over HTTP: the failure boundary
+
+v0.1 proved the journal against destinations that are SQLite files inside the test. A
+real destination sits across a socket: a request can land while its answer is lost, and
+the destination may or may not deduplicate or answer a lookup. `sims/webhook.py` sends the
+same intent, dispatch, outcome sequence over HTTP, and `tests/test_webhook_effect.py`
+drives it against a loopback receiver (`tests/webhook_fixture.py`) whose guarantees are
+switches. No shipped command registers the adapter; `stark.py` stays read only.
+
+Every request carries `Idempotency-Key: <operation id>`, the same on every attempt, and
+`X-GameShark-Fence: <lease generation>`. The operator states what the receiver does as a
+`Contract(dedups, lookup)`; the adapter never infers it.
+
+What the runtime guarantees alone, for any receiver: intent is durable before the first
+byte leaves; the outcome is recorded only after a 2xx; a stale owner commits nothing
+locally; a crash at any point leaves a state recovery can read; and no outcome is ever
+guessed. What happens after an interrupted delivery depends on the receiver:
+
+| Receiver | Reconciliation | Result | Requires |
+|---|---|---|---|
+| deduplicates, has lookup | lookup; adopt when found, else send again | exactly once | nothing more |
+| deduplicates, no lookup | send again under the same key | exactly once; the request repeats, the consequence does not | the receiver keeps keys long enough to cover a restart |
+| no deduplication, has lookup | lookup; adopt when found, else send again | exactly once | lookup reads its own writes. A lagging lookup duplicates: `test_a_lagging_lookup_without_dedup_duplicates` pins this |
+| neither | refuse to guess; block and escalate | at most once | an operator to resolve the block. An effect that never left may block too (crash point B) |
+
+Crash windows covered, each for all four receivers:
+
+| Window | How it is reached | Durable state at death |
+|---|---|---|
+| A before intent | crash label | event pending; no effect row |
+| B after intent, before dispatch | crash label | effect `pending`; nothing sent |
+| C after the 2xx, before the local commit | crash label, and real `SIGKILL` in a subprocess | one delivery at the receiver; effect `pending` |
+| in flight: the receiver applied the request and has not answered | the parent sends `SIGKILL` while the receiver holds its answer | one delivery at the receiver; effect `pending`; the sender never learned it landed |
+| D after the local commit | crash label | effect `done`; event pending |
+
+An outage is not ambiguity. A refused connection, a timeout, a reset, a 5xx, or a 429
+raises `EffectUnavailable`: the effect stays `pending`, the event stays unacknowledged
+with a retry time (`Retry-After` when the receiver sends one), and the next attempt
+reconciles before it sends. Recovery survives a receiver that is down at restart:
+`start()` succeeds, the effect reports `unavailable`, and every other adapter keeps
+working (`test_a_receiver_down_at_restart_does_not_stop_recovery_or_other_duties`). A
+connection that never opened sent nothing, so even the weakest receiver is retried
+without a block, for as long as the process that saw the refusal lives.
+
+Other limits, each pinned by a test:
+
+- A bare 404 is not proof of absence. Only `404 {"found": false}` reads as absent, so a
+  lookup declared for a receiver that has none blocks on first use with nothing sent.
+- A receiver that ignores the fence cannot stop a stale owner that got past local
+  fencing. Deduplication hides the repeat; without it the stale request applies.
+- A definite refusal (4xx) delivered nothing and retries every 60 s. There is no dead
+  letter path and no request signing yet.
+
+## Handoff fuzz
+
+The scenario tests (`test_presence.py`, `test_gateway.py`, `test_net_gateway.py`) cover
+the orderings someone thought of. Two seeded fuzzers cover the rest.
+
+`tests/test_presence_fuzz.py` drives `PresenceManager` with a fake clock: jacks from
+every surface, replays and reused ids, right and wrong generations, drafts, disconnects,
+revocations, deadlines crossed by any amount, restarts, and owner takeovers whose old
+owner keeps writing. After every step it checks the durable state: one active surface
+and at most one open handoff (P1); only the holder at the current generation passes the
+guard, and no generation changes hands (P2); handoffs move only forward and commit to one
+generation (P3); every change has a rightful cause (only the source commits, only the
+target acks before its deadline, only a deadline, a lost target, or a revocation undoes);
+a refusal changes nothing; a fenced owner changes nothing; and nothing stays open past
+its deadlines. The default is 30 seeds of 250 steps. A failure prints its seed and its
+last steps and replays exactly. The file also breaks five rules of the real class, one
+at a time, and requires the same budget to notice each.
+
+`tests/test_gateway_fuzz.py` runs the protocol on the wire: headless Mac, pad, and phone
+clients (`gameshark/gateway_client.py`, the frames StarkKit speaks) against the real
+gateway, coordinator loop, and clock, over the Unix socket and pinned TLS. Steps include
+resends, resends with other text, stale generations, dropped sessions, app relaunches,
+held replies, waiting out a deadline, and a runtime relaunch. It checks from outside the
+process that every accepted message exists once, at its seq, under a generation that
+belonged to its sender; that a refusal left nothing; that the conversation has no gap
+and never two replies in a row; and that identity never changes. Process death on this
+path is covered by `test_gateway_daemon.py`, which kills the real daemon.
+
+Neither fuzzer found a defect in the handoff protocol. Device behavior (audio, app
+lifecycle on iOS) is outside both.
+
+## Inference failures at the surface
+
+`tests/test_chat_failover.py` runs Stark's reply path end to end (gateway, `SurfaceAPI`,
+chat adapter, executor, router, HTTP provider against the loopback SSE fixture) under
+each failure a model server can produce, and reads what a surface would show.
+
+| Condition | Surface state | Then |
+|---|---|---|
+| 429 with `Retry-After` | `waiting`, error `RateLimited`, retry time from the server | one reply; ledger `lost`, `settled` |
+| 500 or 503 | `waiting`, error `ProviderUnavailable` | one reply |
+| stream cut after partial text | `waiting`, error `StreamInterrupted`; the partial text reaches no row and no push | one complete reply |
+| three failures in a row | `failed`, error `AttemptsExhausted`, durable across restart | `retry_reply` answers once |
+| local model fails, cloud fallback granted, conversation `cloud_ok` | none; the fallback answers | the call records `provider=cloud`, `degraded=1`; the next turn returns to local with the cloud's turn in context |
+| local model gone, conversation local only (the default) | `waiting`, error `ModelUnavailable` | no cloud request, with a cloud provider configured and granted; answers when local returns |
+| cloud grant revoked mid run, local still failing | `waiting`, then `failed` with `AttemptsExhausted` | no further cloud request; `retry_reply` answers on local once it returns |
+
+Across the model switch the conversation keeps one ordered history and one reply per
+turn, the failed local attempt is charged once, no reservation stays open, and a local
+only memory never appears in the cloud request and returns, within its own budget, on the
+next local turn. The `stark run` CLI configures one provider; a fallback flag is not
+shipped, because sending Stark's conversation to a cloud endpoint is an operator
+decision.
+
+## The `stark` command and `stark doctor`
+
+The package installs a `stark` console command (`[project.scripts]` in `pyproject.toml`),
+the same CLI as `python stark.py`. `uv run stark ...` works from this directory, and
+`uv build` produces a wheel that carries it.
+
+`stark doctor` is a preflight that observes and repairs nothing: Python and SQLite
+versions, the platform, the database (identity, lease, responsibilities by state, blocked
+effects, pending events, undelivered drafts), whether a daemon holds the instance lock,
+where the GitHub token would come from, the inference endpoint, and the gateway
+directory and token modes. It creates no database, lock, directory, or token, and it
+opens an existing database read only, so it applies no schema and changes no byte of the
+file. It sends one `GET {base}/models` to the endpoint you name and one ping to a daemon
+that already serves; `--offline` sends nothing. Exit 1 when a check fails. `--json` for
+tools.
+
 ## Actual test results
+
+The listing below was recorded at v0.3 step 7 on macOS. The suite has grown since; run
+`uv run pytest -q` for the current count.
 
 ```
 platform darwin -- Python 3.12.13, pytest-9.1.1, pluggy-1.6.0
