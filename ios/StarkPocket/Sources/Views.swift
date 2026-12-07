@@ -200,6 +200,11 @@ struct ConversationList: View {
                     if let line = model.replyLine {
                         ReplyLine(model: model, text: line).id("reply")
                     }
+                    if let note = model.cancelRefusal {
+                        Text(note).font(.caption).foregroundStyle(.orange)
+                            .accessibilityIdentifier("cancelRefusal")
+                            .id("cancelRefusal")
+                    }
                 }
                 .padding()
             }
@@ -211,6 +216,9 @@ struct ConversationList: View {
             // it, and its Retry button, in view.
             .onChange(of: model.replyLine) { _, line in
                 if line != nil { withAnimation { proxy.scrollTo("reply", anchor: .bottom) } }
+            }
+            .onChange(of: model.cancelRefusal) { _, note in
+                if note != nil { withAnimation { proxy.scrollTo("cancelRefusal", anchor: .bottom) } }
             }
             .onAppear { model.markViewed() }
         }
@@ -233,6 +241,11 @@ struct ReplyLine: View {
             Text(text).font(.caption).foregroundStyle(.secondary)
                 .accessibilityIdentifier("replyLine")
             Spacer(minLength: 0)
+            if model.canCancelReply {
+                Button("Cancel") { model.cancelReply() }
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .accessibilityIdentifier("cancelButton")
+            }
             if failed && model.canRetryReply {
                 Button("Retry") { model.retryReply() }
                     .buttonStyle(.bordered).controlSize(.small)

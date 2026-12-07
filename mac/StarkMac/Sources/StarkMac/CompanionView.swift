@@ -75,8 +75,14 @@ struct ChatCard: View {
                             }
                             if let line = model.replyLine {
                                 ReplyLine(text: line, failed: model.state.reply?.failed == true,
-                                          canRetry: model.canRetryReply) { model.retryReply() }
+                                          canRetry: model.canRetryReply, canCancel: model.canCancelReply,
+                                          retry: { model.retryReply() }, cancel: { model.cancelReply() })
                                     .id("reply")
+                            }
+                            if let note = model.cancelRefusal {
+                                Text(note).font(.caption).foregroundStyle(.orange)
+                                    .accessibilityIdentifier("cancelRefusal")
+                                    .id("cancelRefusal")
                             }
                         }
                         .padding(.vertical, 2)
@@ -88,6 +94,9 @@ struct ChatCard: View {
                     // keep it, and its Retry button, in view.
                     .onChange(of: model.replyLine) { _, line in
                         if line != nil { withAnimation { proxy.scrollTo("reply", anchor: .bottom) } }
+                    }
+                    .onChange(of: model.cancelRefusal) { _, note in
+                        if note != nil { withAnimation { proxy.scrollTo("cancelRefusal", anchor: .bottom) } }
                     }
                     .onAppear {
                         if let seq = model.visibleRows.last?.seq { proxy.scrollTo(seq, anchor: .bottom) }
@@ -382,7 +391,9 @@ struct ReplyLine: View {
     let text: String
     let failed: Bool
     let canRetry: Bool
+    let canCancel: Bool
     let retry: () -> Void
+    let cancel: () -> Void
 
     var body: some View {
         HStack(spacing: 6) {
@@ -392,6 +403,10 @@ struct ReplyLine: View {
                 ProgressView().controlSize(.mini)
             }
             Text(text).font(.caption).foregroundStyle(.secondary)
+            if canCancel {
+                Button("Cancel", action: cancel).controlSize(.small)
+                    .accessibilityIdentifier("cancelButton")
+            }
             if failed && canRetry {
                 Button("Retry", action: retry).controlSize(.small)
             }

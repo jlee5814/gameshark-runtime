@@ -157,6 +157,7 @@ public struct ReplyState: Codable, Equatable, Sendable {
     public var pending: Bool { state != "failed" }
 
     public var caption: String {
+        if state == "failed", error == "CallCancelled" { return "Canceled" }
         switch state {
         case "queued": return "Stark has your message"
         case "thinking": return "Stark is thinking…"
@@ -295,6 +296,11 @@ struct RetryResult: Decodable {
     var seq: Int
     var retry: Int
     var replayed: Bool
+}
+
+struct CancelResult: Decodable {
+    var seq: Int
+    var cancelled: Bool
 }
 
 struct SendResult: Decodable {

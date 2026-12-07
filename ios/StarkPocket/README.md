@@ -2,7 +2,9 @@
 
 Stark's iPhone surface. It shows the same Stark the Mac runs: identity, duties, and the
 conversation live in the GameShark runtime on the Mac; the phone is a view that can hold
-Stark's presence. Jack In pulls Stark onto the phone (StarkMac dims and turns read only);
+Stark's presence. Cancel is offered while a reply is queued, thinking, or waiting. A
+canceled reply is the runtime's failed state CallCancelled, and Retry asks for the next
+attempt. Jack In pulls Stark onto the phone (StarkMac dims and turns read only);
 Jack Out sends him home. Transport, pairing, and the threat model:
 [architecture/stark-pocket-transport.md](../../architecture/stark-pocket-transport.md).
 

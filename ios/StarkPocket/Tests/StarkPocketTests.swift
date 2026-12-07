@@ -121,6 +121,7 @@ final class FakeClient: PocketClient, @unchecked Sendable {
         return "h"
     }
     func retryReply(seq: Int) { retries.append(seq) }
+    func cancelReply(seq: Int) { cancels.append(seq) }
     func setDraftProvider(_ provider: @escaping @Sendable () -> String?) { draftProvider = provider }
     func setPath(_ path: NetworkPath) {
         paths.append(path)
@@ -134,6 +135,7 @@ final class FakeClient: PocketClient, @unchecked Sendable {
         clearedSent.append(handoffId)
         emit { if $0.sentDraft?.handoffId == handoffId { $0.sentDraft = nil } }
     }
+    var cancels: [Int] = []
     var sent: [String] = []
     var remembered: [String] = []
     var corrected: [String] = []
@@ -303,6 +305,62 @@ final class PocketModelTests: PocketHarness {
         c.emit { $0.activity = Activity() }
         await settle { model.replyLine == nil }
         XCTAssertNil(model.replyLine)
+    }
+
+    func testCancelReachesTheClientOnlyWhileAReplyIsPending() async throws {
+        let model = try pairedModel()
+        let c = clients[0]
+        model.networkChanged(.wifi)
+        holding(c)
+        for name in ["queued", "thinking", "waiting"] {
+            c.emit { $0.activity = Activity(reply: ReplyState(seq: 3, state: name)) }
+            await settle { model.canCancelReply }
+            XCTAssertTrue(model.canCancelReply, name)
+            XCTAssertFalse(model.canRetryReply, name)
+        }
+        model.cancelReply()
+        XCTAssertEqual(c.cancels, [3])
+        c.emit { $0.activity = Activity(reply: ReplyState(seq: 3, state: "failed",
+                                                          error: "CallCancelled")) }
+        await settle { model.replyLine == "Canceled" }
+        XCTAssertEqual(model.replyLine, "Canceled")
+        XCTAssertTrue(model.canRetryReply)
+        XCTAssertFalse(model.canCancelReply)
+        model.cancelReply()
+        XCTAssertEqual(c.cancels, [3])
+        model.retryReply()
+        XCTAssertEqual(c.retries, [3])
+    }
+
+    func testAGhostPhoneCannotCancelAReply() async throws {
+        let model = try pairedModel()
+        let c = clients[0]
+        model.networkChanged(.wifi)
+        c.emit {
+            $0.connection = .live
+            $0.presence = PresenceInfo(surface: "mac", home: "mac", generation: 2)
+            $0.activity = Activity(reply: ReplyState(seq: 3, state: "thinking"))
+        }
+        await settle { model.replyLine != nil }
+        XCTAssertFalse(model.canCancelReply)
+        model.cancelReply()
+        XCTAssertEqual(c.cancels, [])
+    }
+
+    func testARefusedCancelShowsTheRuntimeMessage() async throws {
+        let model = try pairedModel()
+        let c = clients[0]
+        model.networkChanged(.wifi)
+        holding(c)
+        c.emit {
+            $0.activity = Activity(reply: ReplyState(seq: 3, state: "thinking"))
+            $0.cancelRefusal = "message 3 is not unanswered"
+            $0.rows = [Row(seq: 1, role: "user", content: "question"),
+                       Row(seq: 2, role: "assistant", content: "the answer")]
+        }
+        await settle { model.cancelRefusal != nil }
+        XCTAssertEqual(model.cancelRefusal, "message 3 is not unanswered")
+        XCTAssertEqual(model.visibleRows.last?.content, "the answer")
     }
 
     func testAGhostPhoneSeesAFailedReplyButCannotRetryIt() async throws {

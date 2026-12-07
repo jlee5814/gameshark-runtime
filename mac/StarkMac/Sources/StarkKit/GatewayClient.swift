@@ -99,6 +99,11 @@ public struct ClientState: Equatable, Sendable {
     public var canRetryReply: Bool {
         connection.isLive && isActiveSurface && reply?.failed == true
     }
+    public var canCancelReply: Bool {
+        connection.isLive && isActiveSurface && reply?.pending == true
+    }
+    /// The runtime's words when it refused the last cancel.
+    public var cancelRefusal: String?
     public var isThinking: Bool { activity?.isThinking ?? working }
 
     /// The runtime serves memory commands (its snapshot lists the feature).
@@ -210,7 +215,8 @@ public final class GatewayClient: @unchecked Sendable {
 
     private enum Pending {
         case snapshot, sync, send(String), readyOut(String), ackIn(String), jack(String),
-             draftAck(String), retryReply(Int), memoryList, memory(String), loadout(String)
+             draftAck(String), retryReply(Int), cancelReply(Int), memoryList, memory(String),
+             loadout(String)
     }
 
     public enum JackDirection: String, Sendable {
@@ -259,6 +265,8 @@ public final class GatewayClient: @unchecked Sendable {
     private var retryOwed: Int?
     /// retry_reply sent on this connection and awaiting a result.
     private var retrySent = false
+    private var cancelOwed: Int?
+    private var cancelSent = false
     /// The draft the last ready_out carried, until the runtime answers whether the
     /// committed jack holds it. Kept across reconnects: a lost reply is reconciled by
     /// replaying the same ready_out, which the runtime answers from the durable row.
@@ -415,6 +423,22 @@ public final class GatewayClient: @unchecked Sendable {
         }
     }
 
+    /// Ask the runtime to cancel the reply for seq. It carries the held presence
+    /// generation. The reply's next state arrives in activity, not from this call.
+    public func cancelReply(seq: Int) {
+        queue.async {
+            guard self.st.connection == .live, self.st.presence != nil else {
+                self.st.lastError = "cancel: not connected"
+                self.publish()
+                return
+            }
+            self.st.cancelRefusal = nil
+            self.cancelOwed = seq
+            self.cancelSent = false
+            self.sendCancel()
+        }
+    }
+
     /// Save a fact the user typed as an explicit command. Returns the op id.
     @discardableResult
     public func remember(_ text: String) -> String {
@@ -482,6 +506,7 @@ public final class GatewayClient: @unchecked Sendable {
         trace("send requested msg=\(id)")
         queue.async {
             self.trace("send queued msg=\(id) conn=\(self.st.connection)")
+            self.st.cancelRefusal = nil
             self.st.outbox.append(OutgoingMessage(id: id, text: text, status: .pending,
                                                   presenceGenOverride: presenceGen))
             self.flushOutbox()
@@ -526,6 +551,7 @@ public final class GatewayClient: @unchecked Sendable {
         handoffSent = []
         draftAcksSent = []
         retrySent = false
+        cancelSent = false
         memorySent = []
         memoryListed = false
         loadoutSent = false
@@ -735,6 +761,7 @@ public final class GatewayClient: @unchecked Sendable {
             st.responsibilities = s.responsibilities
             st.working = s.activity.working
             st.activity = s.activity                 // rebuilt wholesale, never merged
+            if s.activity.reply?.error == "CallCancelled" { st.cancelRefusal = nil }
             st.model = s.model
             st.deviceNames = Dictionary((s.devices ?? []).map { ($0.surface, $0.name) },
                                         uniquingKeysWith: { a, _ in a })
@@ -798,6 +825,17 @@ public final class GatewayClient: @unchecked Sendable {
             retrySent = false
             let r = try Wire.decode(Result<RetryResult>.self, from: body).data
             trace("retry seq=\(seq) r\(r.retry) replayed=\(r.replayed)")
+        case .cancelReply(let seq):
+            if cancelOwed == seq { cancelOwed = nil }
+            cancelSent = false
+            let r = try Wire.decode(Result<CancelResult>.self, from: body).data
+            trace("cancel seq=\(seq) cancelled=\(r.cancelled)")
+            if r.cancelled {
+                st.cancelRefusal = nil
+            } else {
+                request("snapshot", .snapshot)
+                requestSync()
+            }
         case .memoryList:
             let p = try Wire.decode(Result<MemoriesPayload>.self, from: body).data
             st.memories = p.memories
@@ -833,6 +871,7 @@ public final class GatewayClient: @unchecked Sendable {
             flushOutbox()
             sendDraftAcks()
             sendRetry()
+            sendCancel()
             flushMemoryOps()
             flushLoadout()
         }
@@ -871,6 +910,16 @@ public final class GatewayClient: @unchecked Sendable {
             // A fenced or invalid refusal is final; anything else retries when live.
             if code == "stale_presence" || code == "invalid", retryOwed == seq { retryOwed = nil }
             if code == "stale_presence" { request("snapshot", .snapshot) }
+        case .cancelReply(let seq):
+            st.lastError = "cancel \(seq): \(code)"
+            cancelSent = false
+            let words = message.flatMap { $0.isEmpty ? nil : $0 } ?? code
+            st.cancelRefusal = words
+            if code == "stale_presence" || code == "invalid", cancelOwed == seq {
+                cancelOwed = nil
+            }
+            if code == "stale_presence" || code == "invalid" { request("snapshot", .snapshot) }
+            if code == "invalid" { requestSync() }
         case .memoryList:
             st.lastError = "memory_list: \(code)"
         case .memory(let opId):
@@ -936,6 +985,7 @@ public final class GatewayClient: @unchecked Sendable {
             guard haveSnapshot, a.boot == nil || a.boot == st.activity?.boot else { return }
             st.working = a.working
             st.activity = a
+            if a.reply?.error == "CallCancelled" { st.cancelRefusal = nil }
         case "memories":
             let p = try Wire.decode(Event<MemoriesPayload>.self, from: body).data
             st.memories = p.memories
@@ -1009,6 +1059,14 @@ public final class GatewayClient: @unchecked Sendable {
         retrySent = true
         request("retry_reply", .retryReply(seq), ["conversation_id": Wire.conversation,
                                                   "seq": seq, "presence_gen": gen])
+    }
+
+    private func sendCancel() {
+        guard st.connection == .live, !cancelSent, let seq = cancelOwed,
+              let gen = st.presence?.generation else { return }
+        cancelSent = true
+        request("cancel_reply", .cancelReply(seq), ["conversation_id": Wire.conversation,
+                                                    "seq": seq, "presence_gen": gen])
     }
 
     private func sendDraftAcks() {

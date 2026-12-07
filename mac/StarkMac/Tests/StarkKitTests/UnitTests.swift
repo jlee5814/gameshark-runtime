@@ -281,6 +281,7 @@ extension DraftContinuityTests {
                 == "No reply: the model took too long")
         #expect(ReplyState(seq: 1, state: "failed", error: "Strange").caption == "No reply: Strange")
         #expect(ReplyState(seq: 1, state: "failed").caption == "No reply")
+        #expect(ReplyState(seq: 1, state: "failed", error: "CallCancelled").caption == "Canceled")
     }
 
     @Test func snapshotCarriesTheModel() throws {
@@ -304,5 +305,26 @@ extension DraftContinuityTests {
         s.connection = .live
         s.activity = Activity(reply: ReplyState(seq: 1, state: "thinking"))
         #expect(!s.canRetryReply)
+    }
+
+    @Test func onlyTheActiveLiveSurfaceMayCancelAPendingReply() {
+        var s = ClientState(surface: "mac")
+        s.connection = .live
+        s.presence = PresenceInfo(surface: "mac", home: "mac", generation: 1)
+        for name in ["queued", "thinking", "waiting"] {
+            s.activity = Activity(reply: ReplyState(seq: 1, state: name))
+            #expect(s.canCancelReply)
+            #expect(!s.canRetryReply)
+        }
+        s.activity = Activity(reply: ReplyState(seq: 1, state: "failed", error: "CallCancelled"))
+        #expect(!s.canCancelReply)
+        #expect(s.canRetryReply)
+        #expect(s.reply?.caption == "Canceled")
+        s.presence = PresenceInfo(surface: "phone", home: "mac", generation: 2)
+        s.activity = Activity(reply: ReplyState(seq: 1, state: "thinking"))
+        #expect(!s.canCancelReply)
+        s.presence = PresenceInfo(surface: "mac", home: "mac", generation: 3)
+        s.connection = .disconnected("gone")
+        #expect(!s.canCancelReply)
     }
 }
