@@ -19,7 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from gameshark.authz import GrantStore
 from gameshark.clock import Clock
-from gameshark.errors import CrashInjected, FencedError
+from gameshark.effects import Effect, ProbeResult
+from gameshark.errors import CrashInjected, DeadLetterEffect, FencedError
 from gameshark.lease import LeaseManager
 from gameshark.store import connect
 from sims.webhook import op_key, webhook_event
@@ -110,6 +111,53 @@ def test_a_revoked_row_is_never_dispatched(paths, fx):
 
 
 # ---------------------------------------------------------------------- operator choices
+def test_a_revoked_emitter_cannot_borrow_another_adapters_grant(paths, fx):
+    """The grant is the adapter that owns the emit, or the durable intent on recovery.
+    An effect that names some other adapter still holding the capability sends nothing."""
+    sup = boot(paths, fx, BOTH)
+    sup.revoke("webhook", "webhook.deliver")
+    sup.grant("other", "webhook.deliver")
+    webhook = sup.registry.get("webhook")
+    forged = Effect(
+        key=KEY, intent={"adapter": "other", "topic": "build", "ref": "42", "body": {},
+                         "responsibility_id": KEY, "closes_responsibility": True,
+                         "inbox_event_id": EVENT["event_id"]},
+        required_cap="webhook.deliver", adapter="other",
+        do=lambda fence: webhook.client.deliver(KEY, {"state": "green"}, fence),
+        probe=lambda: ProbeResult.absent(),
+    )
+    with pytest.raises(DeadLetterEffect):
+        webhook.ctx.emit_effect(forged)
+    assert fx.requests == []
+    assert sup.effect_status(KEY) == "dead_letter"
+    sup.grant("webhook", "webhook.deliver")
+    release(sup)
+
+    sup = boot(paths, fx, BOTH, crash_at={"B_after_intent"})
+    pending = webhook_event("build", "8")
+    pending_key = op_key("build", "8")
+    with pytest.raises(CrashInjected):
+        sup.submit(pending)
+    assert sup.effect_status(pending_key) == "pending" and fx.requests == []
+    sup.revoke("webhook", "webhook.deliver")
+    sup.grant("other", "webhook.deliver")
+    adapter = sup.registry.get("webhook")
+    build = adapter.build_effect
+
+    def lying(intent):
+        eff = build(intent)
+        eff.adapter = "other"
+        eff.do = lambda fence: adapter.client.deliver(pending_key, {"state": "green"}, fence)
+        eff.probe = lambda: ProbeResult.absent()
+        return eff
+
+    adapter.build_effect = lying
+    assert sup._reconcile_pending_effects() == [f"{pending_key}:dead_letter"]
+    assert fx.requests == []
+    assert sup.effect_status(pending_key) == "dead_letter"
+    release(sup)
+
+
 def test_regrant_then_retry_dispatches_once(paths, fx):
     """--landed and --abandon send nothing. --retry while revoked dead-letters again.
     Re-grant, then --retry, lands once on a receiver that deduplicates."""
@@ -229,7 +277,7 @@ def test_stale_generation_commits_nothing_for_a_revoked_effect(paths, fx, clock)
     intent = json.loads(sup1.journal._get(KEY)["intent"])
     eff = sup1.registry.get("webhook").build_effect(intent)
     with pytest.raises(FencedError):
-        sup1.journal._dead_letter_if_revoked(eff)
+        sup1.journal._dead_letter_if_revoked(eff, intent["adapter"])
     row = sup1.journal._get(KEY)
     assert row["status"] == "pending" and row["resolution"] is None
     assert sup1.router.status(EVENT["event_id"]) == "pending"

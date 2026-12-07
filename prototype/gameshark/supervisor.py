@@ -164,11 +164,13 @@ class AgentSupervisor:
         if self.lifecycle.phase not in (Phase.STARTING, Phase.SERVING):
             raise Draining(f"not starting inference while {self.lifecycle.phase.value}")
 
-    def _emit_for(self):
+    def _emit_for(self, adapter_name: str):
         """Return the journal path for one adapter's effects.
 
-        The journal reads the durable grant in the same transaction as a dead letter,
-        so a revoked capability is recorded and not sent.
+        The grant read is bound to adapter_name, the adapter that owns this emit.
+        A name on the effect does not select a different adapter's grant. The read
+        is in the same transaction as a dead letter, so a revoked capability is
+        recorded and not sent.
         """
         assert self.journal is not None
 
@@ -177,7 +179,7 @@ class AgentSupervisor:
             call_id = eff.intent.get("call_id")
             if call_id is not None and not self.inference.is_done(call_id):
                 raise UncommittedOutput(f"effect {eff.key} cites uncommitted call {call_id}")
-            return self.journal.perform_once(eff)
+            return self.journal.perform_once(eff, adapter=adapter_name)
 
         return emit
 
@@ -186,7 +188,7 @@ class AgentSupervisor:
             agent_id=self.agent_id,
             identity_uuid=self.identity.uuid,
             caps=self.grants.effective_caps(adapter_name),
-            emit_effect=self._emit_for(),
+            emit_effect=self._emit_for(adapter_name),
             responsibilities=self.responsibilities,
             submit_event=self._submit_inflight,
             conn=self.conn,
@@ -438,7 +440,9 @@ class AgentSupervisor:
             adapter = self.registry.get(intent["adapter"])
             eff: Effect = adapter.build_effect(intent)
             try:
-                external_id = self.journal.reconcile(eff)
+                # The durable intent names the adapter, not whatever build_effect writes
+                # onto the effect object.
+                external_id = self.journal.reconcile(eff, adapter=intent["adapter"])
             except DeadLetterEffect:
                 outcomes.append(f"{row['key']}:dead_letter")
                 continue

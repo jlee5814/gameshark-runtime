@@ -107,8 +107,11 @@ blocked | dead_letter --resolve --abandon--> abandoned   (never dispatched)
 N defaults to 3 (`AgentSupervisor(refusal_limit=...)`). A definitive refusal dead-letters
 on the first rejection. A revoked required grant uses the same `dead_letter` row, so
 `stark effects list` and `stark effects resolve` are the operator surface. There is no
-second queue. The journal reads `grants` in the same fenced transaction that inserts or
-updates the row. That transaction does not probe and does not send. `refusal_count` is
+second queue. The journal reads `grants` for the adapter the supervisor is
+dispatching: the one that owns the emit, or, on recovery, the adapter named by the
+durable intent. A name on the effect object does not select another adapter's grant.
+That read shares the fenced transaction that inserts or updates the row. The
+transaction does not probe and does not send. `refusal_count` is
 not incremented. The inbox event moves from `pending` to `dead` in that same transaction,
 and the duty the effect owns is blocked.
 
@@ -191,6 +194,7 @@ supervisor1        effect journal        GitHub (remote)        supervisor2 (res
 | a retry while the grant is still revoked dead-letters and does not dispatch | `test_retry_after_a_revoked_grant_does_not_dispatch` |
 | revoked inbox event and pending effect become dead_letter | `test_revoked_inbox_event_and_pending_effect_dead_letter` |
 | a revoked row is never dispatched | `test_a_revoked_row_is_never_dispatched` |
+| a revoked emitter cannot borrow another adapter's grant | `test_a_revoked_emitter_cannot_borrow_another_adapters_grant` |
 | re-grant then --retry lands once; --landed and --abandon send nothing | `test_regrant_then_retry_dispatches_once` |
 | restore before the revocation check dispatches once; restore after does not | `test_restore_before_the_revocation_check_dispatches_once` |
 | stale generation commits nothing for a revoked effect | `test_stale_generation_commits_nothing_for_a_revoked_effect` |

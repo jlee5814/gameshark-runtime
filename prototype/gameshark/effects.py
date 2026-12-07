@@ -169,8 +169,12 @@ class EffectJournal:
                 self._ack_inbox(intent)
                 self._responsibility(intent, "done", "done", now)
 
-    def perform_once(self, eff: Effect) -> str:
-        """Perform a consequential effect at most once in observable consequence."""
+    def perform_once(self, eff: Effect, *, adapter: str) -> str:
+        """Perform a consequential effect at most once in observable consequence.
+
+        adapter is the supervisor's adapter, the one that owns this emit. The grant
+        check uses that name. A name carried on the effect does not choose the grant.
+        """
         self._crash("A_before_intent")
 
         prior = self._get(eff.key)
@@ -185,23 +189,23 @@ class EffectJournal:
                 # Reconcile already tried this recovery. Do not send, and do not count again.
                 raise EffectUnavailable(f"effect {eff.key} already attempted this recovery")
 
-        self._refuse_if_revoked(eff)
+        self._refuse_if_revoked(eff, adapter)
         # Checkpoint intent before any external action (I3). A revoked grant never
         # reaches this write: it is already dead_letter.
         self._write(eff.key, "pending", eff.intent, None)
         self._crash("B_after_intent")
 
-        external_id = self._reconcile_or_dispatch(eff)
+        external_id = self._reconcile_or_dispatch(eff, adapter)
 
         # Checkpoint outcome (I4, I7).
         self._write(eff.key, "done", eff.intent, external_id)
         self._crash("D_after_done")
         return external_id
 
-    def _reconcile_or_dispatch(self, eff: Effect) -> str:
+    def _reconcile_or_dispatch(self, eff: Effect, adapter: str) -> str:
         # The grant is read again here, after the pending checkpoint, so a revoke that
-        # committed in between is still not sent.
-        self._refuse_if_revoked(eff)
+        # committed in between is still not sent. adapter is the supervisor's adapter.
+        self._refuse_if_revoked(eff, adapter)
         try:
             result = eff.probe()
         except EffectUnavailable:
@@ -217,7 +221,7 @@ class EffectJournal:
         # ABSENT: dispatch under the current fence; destination idempotency makes a
         # duplicate dispatch a no op. One more read so a revoke after the probe is
         # not followed by a send.
-        self._refuse_if_revoked(eff)
+        self._refuse_if_revoked(eff, adapter)
         try:
             external_id = eff.do(self.generation)
         except AmbiguousEffect:
@@ -376,28 +380,29 @@ class EffectJournal:
                     (new_status, row["event_id"], old_status),
                 )
 
-    def _refuse_if_revoked(self, eff: Effect) -> None:
-        """Dead-letter and raise when the durable grant is not effective.
+    def _refuse_if_revoked(self, eff: Effect, adapter: str) -> None:
+        """Dead-letter and raise when adapter's durable grant is not effective.
 
-        One fenced transaction reads the grant and, only when it is revoked or absent,
-        writes dead_letter. A grant restored before this read is left alone and the
-        caller may dispatch. A grant restored after the commit does not reopen the row.
-        No probe and no delivery. V_mid_revoke fires after that read and before the write,
-        so a kill there commits nothing.
+        One fenced transaction reads that adapter's grant and, only when it is revoked
+        or absent, writes dead_letter. The effect's own adapter field is not the grant
+        key. A grant restored before this read is left alone and the caller may dispatch.
+        A grant restored after the commit does not reopen the row. No probe and no
+        delivery. V_mid_revoke fires after that read and before the write, so a kill
+        there commits nothing.
         """
-        if self._dead_letter_if_revoked(eff):
+        if self._dead_letter_if_revoked(eff, adapter):
             raise DeadLetterEffect(
-                f"effect {eff.key} not sent; {eff.adapter} {eff.required_cap} is revoked"
+                f"effect {eff.key} not sent; {adapter} {eff.required_cap} is revoked"
             )
 
-    def _dead_letter_if_revoked(self, eff: Effect) -> bool:
-        """Return True when the row is dead_letter because the grant is not effective."""
+    def _dead_letter_if_revoked(self, eff: Effect, adapter: str) -> bool:
+        """Return True when the row is dead_letter because adapter's grant is not effective."""
         now = self.clock.now()
         with write_txn(self.conn):
             self.lease.guard_in_txn(self.generation)
             grant = self.conn.execute(
                 "SELECT granted FROM grants WHERE agent_id=? AND adapter=? AND cap=?",
-                (self.agent_id, eff.adapter, eff.required_cap),
+                (self.agent_id, adapter, eff.required_cap),
             ).fetchone()
             if grant is not None and int(grant["granted"]) == 1:
                 return False
@@ -477,9 +482,10 @@ class EffectJournal:
         self._crash("R_after_resolve")
         return "applied"
 
-    def reconcile(self, eff: Effect) -> str | None:
+    def reconcile(self, eff: Effect, *, adapter: str) -> str | None:
         """Drive one pending effect to a terminal state on recovery.
 
+        adapter is the adapter named by the durable intent, the one this process loaded.
         Returns the external id if completed, or None if it blocked.
         """
         row = self._get(eff.key)
@@ -488,7 +494,7 @@ class EffectJournal:
         if row["status"] in ("blocked", "dead_letter", "abandoned"):
             return None
         try:
-            external_id = self._reconcile_or_dispatch(eff)
+            external_id = self._reconcile_or_dispatch(eff, adapter)
         except AmbiguousEffect:
             return None
         self._write(eff.key, "done", eff.intent, external_id)
