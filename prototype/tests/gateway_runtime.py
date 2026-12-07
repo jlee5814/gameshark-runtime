@@ -52,7 +52,8 @@ class Runtime:
     def __init__(self, db: Path, sock_dir: Path, gate: Gate | None = None,
                  github=None, lan: bool = False, allow=None, limiter=None,
                  port: int = 0, tailnet_allow=None, providers=None, spec=None,
-                 tracker_policy=None, privacy=None, retry_s: float = 0.05) -> None:
+                 tracker_policy=None, privacy=None, retry_s: float = 0.05,
+                 poll_interval_s: float = 3600.0) -> None:
         self.db = db
         self.sock = sock_dir / "stark.sock"
         self.token_path = sock_dir / "gateway.token"
@@ -83,6 +84,8 @@ class Runtime:
         self.privacy = privacy
         # Least delay before a refused reply's event is handed back to its handler.
         self.retry_s = retry_s
+        # How often the PR monitor polls when github is set (default: once, in effect).
+        self.poll_interval_s = poll_interval_s
         self.logs: list[str] = []
         self.thread = threading.Thread(target=self._run, name="coordinator", daemon=True)
 
@@ -96,7 +99,8 @@ class Runtime:
             if self.github is not None:
                 from sims.github_monitor import GitHubMonitorAdapter
 
-                sup.add_adapter(GitHubMonitorAdapter(self.github, poll_interval_s=3600.0))
+                sup.add_adapter(GitHubMonitorAdapter(self.github,
+                                                     poll_interval_s=self.poll_interval_s))
             self.sup = sup
             sup.enable_presence("mac", prepare_timeout_s=2.0, ack_timeout_s=1.0)
             if self.providers is None:

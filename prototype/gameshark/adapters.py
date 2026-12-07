@@ -37,6 +37,7 @@ class AdapterContext:
     activity: object = None                    # ActivityTracker: mark execution, read only
     memory: object = None                      # MemoryStore: operator forget controls only
     loadout: object = None                     # LoadoutStore: operator loadout controls only
+    attention: object = None                   # AttentionStore: operator attention controls only
 
 
 class Adapter(Protocol):

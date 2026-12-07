@@ -23,7 +23,9 @@ final class StarkModel {
     }
     var clickThrough = false
     /// The chat card shows saved memories instead of the conversation.
-    var showMemories = false
+    var showMemories = false { didSet { if showMemories { showFeed = false } } }
+    /// The chat card shows Stark's updates instead of the conversation.
+    var showFeed = false { didSet { if showFeed { showMemories = false } } }
     private(set) var viewedSeq = -1 { didSet { followRuntime() } }
 
     /// Stark's sprite body, or nil when no atlas loaded (the vector avatar draws instead).
@@ -58,6 +60,9 @@ final class StarkModel {
         relay.model = self
         let box = draftBox
         client.setDraftProvider { box.get() }
+        // The client claims an update's one interruption only while this voice could
+        // speak it: Stark here, unmuted, the microphone closed.
+        voice.onCanAnnounce = { [client] on in client.setInterruptible(on) }
         listen = CaptureCoordinator(
             input: SFSpeechInput(trace: SpeechLog.trace), speech: voice, trace: SpeechLog.trace,
             submit: { [weak self] text in self?.submit(text) ?? false },
@@ -178,7 +183,7 @@ final class StarkModel {
 
     // MARK: voice
 
-    var speaking: Bool { voice.speakingSeq != nil }
+    var speaking: Bool { voice.isSpeaking }
 
     /// A tap on Stark while he talks only silences him; otherwise it does what it always did.
     func avatarTapped() -> Bool {
@@ -188,6 +193,19 @@ final class StarkModel {
     }
 
     func replay(_ row: Row) { voice.replay(seq: row.seq) }
+
+    // MARK: updates
+
+    /// Mark everything read. The runtime takes it only from the surface Stark is on.
+    func ackFeed() {
+        guard state.canAckFeed else { return }
+        client.ackFeed()
+    }
+
+    /// The standing mode; choosing one also ends a timed quiet. Any surface may set it.
+    func setAttention(_ mode: AttentionMode) { client.setAttention(mode) }
+
+    func quiet(for seconds: Double) { client.quiet(for: seconds) }
 
     func apply(_ s: ClientState) {
         let identityChanged = s.identity?.uuid != state.identity?.uuid

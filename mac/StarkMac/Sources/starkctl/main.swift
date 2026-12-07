@@ -13,10 +13,13 @@ import Foundation
 //   starkctl mute on|off       Stark's voice on this Mac
 //   starkctl hush              stop speaking now
 //   starkctl replay SEQ        read an assistant row aloud again
+//   starkctl updates open|close   Stark's updates in the chat card
+//   starkctl ack               mark every update read (only where Stark is)
+//   starkctl attention all|urgent|quiet|SECONDS   the mode, or a timed quiet
 //   starkctl snapshot PATH
 let args = Array(CommandLine.arguments.dropFirst())
 guard let cmd = args.first else {
-    FileHandle.standardError.write(Data("usage: starkctl move|chat|say|draft|memories|forget|clickthrough|reconnect|jackin|mute|hush|replay|snapshot ...\n".utf8))
+    FileHandle.standardError.write(Data("usage: starkctl move|chat|say|draft|memories|forget|updates|ack|attention|clickthrough|reconnect|jackin|mute|hush|replay|snapshot ...\n".utf8))
     exit(2)
 }
 DistributedNotificationCenter.default().postNotificationName(

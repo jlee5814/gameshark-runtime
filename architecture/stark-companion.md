@@ -89,6 +89,10 @@ machinery. Surfaces reach only `stark:main`.
 | `ack_in {handoff_id, presence_gen}` | write | target confirms its arrival |
 | `jack {handoff_id, to: self\|home, presence_gen}` | write | Jack In to the caller, or Jack Out home from the holder |
 | `loadout_set {op_id, override}` | write | pin or clear Stark's avatar loadout (Phase 4.4B, [stark-avatar-loadout.md](stark-avatar-loadout.md)) |
+| `feed {include_read}` | read | Stark's updates and the attention mode (Phase 4.5A, [stark-attention.md](stark-attention.md)) |
+| `feed_ack {ids \| all, presence_gen}` | write | mark updates read |
+| `feed_announce {op_id, ids, presence_gen}` | write | claim the one interruption an update may cause |
+| `attention_set {op_id, mode \| quiet_for_s}` | write | set how much of the feed may interrupt |
 
 Pushes (`event` frames with a monotonic `rev`): `presence`, `responsibilities`,
 `messages` (rows after the last seq that session was sent), then `activity`, in that

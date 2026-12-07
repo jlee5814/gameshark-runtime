@@ -260,6 +260,10 @@ public struct Snapshot: Decodable, Equatable, Sendable {
     public var memory: MemorySummary?
     /// What Stark wears; absent before Phase 4.4B, which draws the standard sprite.
     public var loadout: LoadoutState?
+    /// Unread counts and the attention mode; absent before Phase 4.5A. The items come
+    /// from feed and feed pushes.
+    var feed: FeedCounts?
+    public var attention: AttentionState?
 }
 
 struct ReadyOutResult: Decodable {

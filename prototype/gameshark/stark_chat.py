@@ -174,7 +174,8 @@ class StarkChatAdapter:
     def apply_control(self, action: str, payload: dict) -> str:
         """Operator controls. jack moves presence toward another surface (demo and tests);
         forget_memory forgets one saved memory for `stark.py memory forget`; loadout pins or
-        clears Stark's avatar loadout for `stark.py loadout`."""
+        clears Stark's avatar loadout for `stark.py loadout`; attention sets how much of
+        the feed may interrupt for `stark.py attention`."""
         ctx = self.ctx
         assert ctx is not None
         if action == "loadout":
@@ -183,6 +184,14 @@ class StarkChatAdapter:
             op = str(payload.get("op_id") or f"cli-{uuidlib.uuid4().hex}")
             lo = ctx.loadout.set_override("operator-cli", op, payload.get("override"))
             return f"loadout:{lo.effective}:override={lo.override or 'auto'}"
+        if action == "attention":
+            if ctx.attention is None:
+                raise ValueError("attention is not enabled")
+            op = str(payload.get("op_id") or f"cli-{uuidlib.uuid4().hex}")
+            at = ctx.attention.set("operator-cli", op, mode=payload.get("mode"),
+                                   quiet_for_s=payload.get("quiet_for_s"))
+            until = f":quiet_until={at.quiet_until:.0f}" if at.quiet_until else ""
+            return f"attention:{at.effective}:mode={at.mode}{until}"
         if action == "forget_memory":
             if ctx.memory is None:
                 raise ValueError("memory is not enabled")

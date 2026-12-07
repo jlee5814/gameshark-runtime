@@ -34,6 +34,14 @@ lease like memory_forget: any authenticated surface may pin gym or default, or c
 pin. The snapshot carries the current loadout, and a change from either input (an
 explicit message or an override) pushes a loadout event to every live session. A
 surface that reconnects reads it from the snapshot, never from its own rows.
+
+The feed (Phase 4.5A) is Stark's updates on every surface: feed reads it, feed_ack marks
+updates read, and feed_announce claims the right to interrupt for the ones the runtime
+offers; both writes act as Stark's body and are fenced by presence like send.
+attention_set, fenced only by the lease like loadout_set, sets how much may interrupt.
+The snapshot carries counts and the mode; a change pushes the whole feed view (at most
+50 items) to every live session, after presence, so a surface learns it lost presence
+before it could see an offer made after that.
 """
 
 from __future__ import annotations
@@ -42,6 +50,7 @@ import re
 import uuid
 from collections.abc import Callable
 
+from gameshark.attention import MAX_IDS, MODES
 from gameshark.devices import AuthRejected, DeviceRegistry
 from gameshark.errors import Cancelled, Draining, FencedError, HandoffConflict, StalePresence
 from gameshark.gateway import HELLO, LOST, PROTO_VERSIONS, GatewayServer, Session
@@ -62,7 +71,7 @@ MAX_TEXT = 8 * 1024
 PAGE = 500
 SERVER = "gameshark-runtime/0.4"
 CONVERSATIONS = frozenset({CONVERSATION})   # the only conversations a surface may touch
-FEATURES = ("memory", "loadout")            # optional commands this runtime serves
+FEATURES = ("memory", "loadout", "feed")    # optional commands this runtime serves
 
 
 class Invalid(Exception):
@@ -116,6 +125,14 @@ def _memory_id(msg: dict) -> str:
     return v
 
 
+def _ids(msg: dict) -> list[int]:
+    v = msg.get("ids")
+    if not isinstance(v, list) or not v or len(v) > MAX_IDS or any(
+            isinstance(i, bool) or not isinstance(i, int) or i < 1 or i > 2**53 for i in v):
+        raise Invalid(f"ids must be 1 to {MAX_IDS} positive integers")
+    return v
+
+
 def _device(sess: Session) -> str | None:
     return getattr(sess, "device_id", None)
 
@@ -157,6 +174,10 @@ class SurfaceAPI:
             "memory_correct": self._memory_correct,
             "memory_forget": self._memory_forget,
             "loadout_set": self._loadout_set,
+            "feed": self._feed,
+            "feed_ack": self._feed_ack,
+            "feed_announce": self._feed_announce,
+            "attention_set": self._attention_set,
         }
 
     # ------------------------------------------------------------------ loop hooks
@@ -265,6 +286,10 @@ class SurfaceAPI:
             "memory": self._memory_summary(),
             # What Stark wears: runtime owned, the same on every surface.
             "loadout": self._loadout(),
+            # Counts only; the items come from feed and feed pushes.
+            "feed": self._attention().counts(),
+            # How much of the feed may interrupt: runtime owned, the same everywhere.
+            "attention": self._attention().current().view(),
         }
 
     def _sync(self, sess: Session, msg: dict) -> dict:
@@ -404,6 +429,47 @@ class SurfaceAPI:
 
     def _loadout(self) -> dict:
         return self._loadout_store().current().view()
+
+    # ------------------------------------------------------------------ feed and attention
+    def _attention(self):
+        if self.sup.attention is None:
+            raise Invalid("attention is not enabled")
+        return self.sup.attention
+
+    def _feed(self, sess: Session, msg: dict) -> dict:
+        include_read = msg.get("include_read", False)
+        if not isinstance(include_read, bool):
+            raise Invalid("include_read must be true or false")
+        return self._attention().view(include_read)
+
+    def _feed_ack(self, sess: Session, msg: dict) -> dict:
+        gen = _int(msg, "presence_gen", 0)
+        if msg.get("all") is True and "ids" not in msg:
+            ids = None
+        elif "all" not in msg:
+            ids = _ids(msg)
+        else:
+            raise Invalid("give ids, or all: true, and never both")
+        store = self._attention()
+        acked = store.ack(sess.surface, gen, ids)
+        return {"acked": acked, **store.counts()}
+
+    def _feed_announce(self, sess: Session, msg: dict) -> dict:
+        op = _id(msg, "op_id")
+        ids = _ids(msg)
+        gen = _int(msg, "presence_gen", 0)
+        claimed, replayed = self._attention().announce(sess.surface, gen, op, ids)
+        return {"announce": claimed, "replayed": replayed}
+
+    def _attention_set(self, sess: Session, msg: dict) -> dict:
+        op = _id(msg, "op_id")
+        mode, quiet = msg.get("mode"), msg.get("quiet_for_s")
+        if (mode is None) == (quiet is None):
+            raise Invalid("give exactly one of mode and quiet_for_s")
+        if mode is not None and mode not in MODES:
+            raise Invalid(f"mode must be one of {list(MODES)}")
+        at = self._attention().set(sess.surface, op, mode=mode, quiet_for_s=quiet)
+        return {"attention": at.view(), "replayed": at.replayed}
 
     # ------------------------------------------------------------------ devices
     def _authenticate(self, sess: Session, req: AuthRequest) -> None:
@@ -580,6 +646,12 @@ class SurfaceAPI:
         loadout = self._loadout()
         if self._changed("loadout", loadout):
             self._push(sessions, "loadout", loadout)
+        # The whole view: counts, items with their offers, and the mode. It changes when an
+        # update lands, is read, is claimed, or lapses, and when a timed quiet ends.
+        if self.sup.attention is not None:
+            feed = self.sup.attention.view()
+            if self._changed("feed", feed):
+                self._push(sessions, "feed", feed)
         # After rows, so a surface never shows Stark idle before his reply has arrived.
         self._push_activity(sessions)
 

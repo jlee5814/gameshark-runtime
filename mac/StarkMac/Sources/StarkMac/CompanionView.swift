@@ -17,6 +17,11 @@ struct CompanionView: View {
             }
             body(for: model)
                 .frame(width: model.avatarSize.width, height: model.avatarSize.height)
+                .overlay(alignment: .topTrailing) {
+                    if model.state.feedAvailable {
+                        FeedBadge(feed: model.state.feed).allowsHitTesting(false)
+                    }
+                }
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
                     .onChanged { _ in controller.dragChanged() }
@@ -52,6 +57,19 @@ struct ChatCard: View {
             HStack(alignment: .top) {
                 StatusView(state: model.state, badge: model.modelBadge)
                 VoiceControls(voice: model.voice)
+                if model.state.feedAvailable {
+                    Button { model.showFeed.toggle() } label: {
+                        HStack(spacing: 2) {
+                            Image(systemName: model.state.feed.urgent > 0 ? "bell.badge" : "bell")
+                            if let count = FeedText.badge(model.state.feed) {
+                                Text(count).font(.caption2.monospacedDigit())
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Updates (\(model.state.feed.unread) unread)")
+                    .accessibilityLabel("Updates, \(model.state.feed.unread) unread")
+                }
                 if model.state.memoryAvailable {
                     Button { model.showMemories.toggle() } label: {
                         Image(systemName: "brain")
@@ -63,6 +81,8 @@ struct ChatCard: View {
             Divider()
             if model.showMemories {
                 MemoryPanel(model: model)
+            } else if model.showFeed {
+                FeedPanel(model: model)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -361,7 +381,7 @@ struct VoiceControls: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            if voice.speakingSeq != nil {
+            if voice.isSpeaking {
                 Button { voice.stop() } label: { Image(systemName: "stop.fill") }
                     .buttonStyle(.borderless)
                     .help("Stop speaking")

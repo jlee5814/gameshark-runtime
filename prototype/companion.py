@@ -9,6 +9,10 @@ An optional on_new hook (a macOS banner, for example) fires only after a row is 
 inserted. The row is the source of truth; the banner is best effort and may repeat if the
 process dies between insert and journal outcome.
 
+Given an agent_id, each new row also records, in the same transaction, its priority and
+whether it may interrupt the operator (gameshark/attention.py). The hook's note carries
+that decision, so a banner can stay silent while the operator asked for quiet.
+
 Run the feed view: uv run python companion.py <runtime_db>
 """
 
@@ -29,28 +33,43 @@ class Companion:
     def __init__(self, conn: sqlite3.Connection,
                  on_new: Callable[[dict], None] | None = None,
                  fenced: Callable[[Callable[[sqlite3.Connection], int]], int] | None = None,
-                 ) -> None:
+                 agent_id: str | None = None,
+                 now: Callable[[], float] = time.time) -> None:
         self.conn = conn
         self.on_new = on_new
+        # Set: decide each new row's attention under this identity's mode, on this clock.
+        self.agent_id = agent_id
+        self.now = now
         # Runs the insert inside the owner's lease guarded transaction, so a worker that
         # lost its lease after checkpointing intent cannot deliver (destination fencing).
         self.fenced = fenced
 
     def write(self, op_key: str, repo: str, pr: int, kind: str, event_id: str,
               summary: str, reason: str, fence: int = 0, url: str | None = None) -> str:
-        # Idempotent by op_key; a retried delivery is a no op.
+        decided: dict = {}
+
+        # Idempotent by op_key; a retried delivery is a no op and keeps the first decision.
         def _insert(conn: sqlite3.Connection) -> int:
+            d = None
+            if self.agent_id is not None:
+                from gameshark.attention import decide_in_txn
+
+                d = decide_in_txn(conn, self.agent_id, kind, self.now())
+                decided.update(priority=d.priority, attention=d.attention, quiet=d.quiet)
             return conn.execute(
                 "INSERT OR IGNORE INTO notifications(op_key, repo, pr, kind, event_id, "
-                "summary, reason, created, url) VALUES(?,?,?,?,?,?,?,?,?)",
-                (op_key, repo, pr, kind, event_id, summary, reason, time.time(), url),
+                "summary, reason, created, url, priority, attention, announce_by) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (op_key, repo, pr, kind, event_id, summary, reason, time.time(), url,
+                 d.priority if d else None, d.attention if d else None,
+                 d.announce_by if d else None),
             ).rowcount
 
         inserted = self.fenced(_insert) if self.fenced else _insert(self.conn)
         if inserted == 1 and self.on_new is not None:
             try:
                 self.on_new({"repo": repo, "pr": pr, "kind": kind, "summary": summary,
-                             "reason": reason, "url": url})
+                             "reason": reason, "url": url, **decided})
             except Exception:  # noqa: S110
                 pass                      # a banner failure never fails a durable delivery
         return op_key

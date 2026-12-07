@@ -30,6 +30,7 @@ from pathlib import Path
 
 from gameshark.activity import ActivityTracker
 from gameshark.adapters import Adapter, AdapterContext, AdapterRegistry
+from gameshark.attention import AttentionStore
 from gameshark.authz import GrantStore
 from gameshark.clock import Clock
 from gameshark.conversation import SurfaceConversation
@@ -101,6 +102,7 @@ class AgentSupervisor:
         self.surface: SurfaceConversation | None = None
         self.memory: MemoryStore | None = None
         self.loadout: LoadoutStore | None = None
+        self.attention: AttentionStore | None = None
         # What runs right now, for surfaces. In memory and read only: never durable state.
         self.activity = ActivityTracker()
 
@@ -196,6 +198,7 @@ class AgentSupervisor:
             activity=self.activity,
             memory=self.memory,
             loadout=self.loadout,
+            attention=self.attention,
         )
 
     def _fenced(self, fn):
@@ -240,6 +243,9 @@ class AgentSupervisor:
         self.inference.memory = self.memory
         self.loadout = LoadoutStore(self.conn, self.agent_id, self.lease, self.generation,
                                     self.clock, crash=self._maybe_crash)
+        self.attention = AttentionStore(self.conn, self.agent_id, self.lease,
+                                        self.generation, self.presence, self.clock,
+                                        crash=self._maybe_crash)
         if self._inference_cfg is not None:
             self._start_inference()
         self.router = EventRouter(

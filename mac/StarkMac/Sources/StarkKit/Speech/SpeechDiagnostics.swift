@@ -58,6 +58,8 @@ public enum SpeechDiagnostic: Equatable, Sendable {
     case lifecycle(Lifecycle)
     /// A push to talk decision; lengths only, never the transcript.
     case capture(CaptureMachine.Decision)
+    /// An update this surface had claimed was not spoken.
+    case noticeDropped(NoticeMachine.Drop)
 
     public var line: String {
         switch self {
@@ -111,10 +113,15 @@ public enum SpeechDiagnostic: Equatable, Sendable {
             "system \(l.rawValue)"
         case .capture(let d):
             "capture " + Self.name(d)
+        case .noticeDropped(let why):
+            "notice dropped reason=\(why)"
         }
     }
 
-    static func name(_ id: Utterance.ID) -> String { "seq=\(id.seq) tok=\(id.token)" }
+    /// A reply is named by its row; an update's line (NoticeMachine) has no row.
+    static func name(_ id: Utterance.ID) -> String {
+        NoticeMachine.isNotice(id) ? "notice tok=\(id.token)" : "seq=\(id.seq) tok=\(id.token)"
+    }
 
     static func name(_ why: SpeechMachine.Disarm) -> String {
         switch why {

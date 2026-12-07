@@ -3,6 +3,30 @@
 Versions follow the runtime's own milestones. The package version lives in
 `prototype/pyproject.toml`.
 
+## Unreleased
+
+### Added
+
+- Phase 4.5A, runtime half: Stark's feed on every surface and an attention budget
+  (`architecture/stark-attention.md`). New surface commands `feed`, `feed_ack`,
+  `feed_announce`, `attention_set`; a `feed` push; `feed` and `attention` in the
+  snapshot; `stark attention`. An update interrupts at most once, only through the
+  surface that holds presence, and never under quiet.
+- Phase 4.5A, client half in StarkKit: `ClientState.feed` and `announcement`, the claim
+  behind `GatewayClient.setInterruptible`, `NoticeMachine` for the spoken line,
+  `ackFeed`, `setAttention`, `quiet(for:)`. The claim is off until an app turns it on.
+- Phase 4.5A in StarkMac and Stark Pocket: Stark says a claimed update once on the
+  device he is on; an unread badge on Stark and beside a bell; a list of unread updates
+  with Mark All Read; Everything, Urgent only, Quiet, and a timed quiet. `starkctl`
+  gained `updates`, `ack`, and `attention`. Not yet accepted by a person.
+- `mac/scripts/demo.sh --only updates`: the acceptance run drives the real StarkMac
+  through one update (said once, silent after a relaunch and under quiet, listed and
+  read). CI's `swift` job runs it and keeps the app's snapshots.
+
+### Changed
+
+- A banner from `stark run --notify` stays silent while the mode is quiet.
+
 ## 0.4.0
 
 The first versioned release. It covers everything on `main` through Phase 4.4B, plus
@@ -44,6 +68,8 @@ the hardening below.
 
 ### Fixed
 
+- An editable install copied `stark.py` into site-packages, so the `stark` command kept
+  running old code after an edit. The install now copies nothing.
 - Restart no longer raises when a pending event's capability was revoked after the event
   was accepted. The event stays pending and unexecuted, and every other duty recovers.
   Before, one such event made every start fail until the grant was restored.
