@@ -277,6 +277,25 @@ def test_the_installed_stark_command_is_the_same_cli(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_an_editable_install_runs_the_file_being_edited(tmp_path):
+    """The install must put this directory on the path and copy nothing. A copy of
+    stark.py in site-packages shadows the working file, and `stark` then runs old code
+    until the next reinstall."""
+    if not Path(sys.executable).with_name("stark").exists():
+        pytest.skip("project not installed in this environment (uv sync installs it)")
+    out = subprocess.run(
+        [sys.executable, "-c", "import stark, companion; print(stark.__file__); "
+                               "print(companion.__file__)"],
+        capture_output=True, text=True, timeout=60, check=True, cwd=tmp_path)
+    here = Path(__file__).resolve().parents[1]
+    found = [Path(line).resolve() for line in out.stdout.split()]
+    if found[0].parent != here:
+        pytest.skip("installed from a wheel, not editable")
+    assert found == [here / "stark.py", here / "companion.py"]
+    site = [p for p in map(Path, sys.path) if p.name == "site-packages"]
+    assert not any((p / name).exists() for p in site for name in ("stark.py", "companion.py"))
+
+
 def test_text_output_lists_every_check_with_a_tally(tmp_path, capsys):
     code, out = run(capsys, "--db", str(tmp_path / "runtime.db"), "doctor", "--offline")
     assert code == 0
