@@ -45,7 +45,9 @@ mlx_lm.server, LM Studio; also `GAMESHARK_INFERENCE_URL`). `run` will not start 
 one; `--fake-model` asks for the deterministic demo model instead, whose replies begin
 `[fake model]` and which the chat card badges. Under the newest message the card shows what
 the reply is doing (Stark has your message, Stark is thinking, Waiting for the model, No
-reply) and offers Retry on a failed reply. It never shows invented text.
+reply, Canceled). It offers Cancel while that reply is queued, thinking, or waiting, and
+Retry once the runtime reports it failed. A refused cancel shows the runtime's message.
+A reply that already landed stays in the transcript. The card never shows invented text.
 
 ## Stark's sprites
 

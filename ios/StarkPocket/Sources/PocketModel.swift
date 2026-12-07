@@ -14,6 +14,7 @@ protocol PocketClient: AnyObject {
     @discardableResult func send(_ text: String, presenceGen: Int?) -> String
     @discardableResult func jack(_ to: GatewayClient.JackDirection) -> String
     func retryReply(seq: Int)
+    func cancelReply(seq: Int)
     func setDraftProvider(_ provider: @escaping @Sendable () -> String?)
     func confirmDraft(_ handoffId: String)
     func clearSentDraft(_ handoffId: String)
@@ -330,6 +331,15 @@ final class PocketModel {
     func retryReply() {
         guard canRetryReply, let seq = state?.reply?.seq else { return }
         client?.retryReply(seq: seq)
+    }
+
+    var canCancelReply: Bool { state?.canCancelReply ?? false }
+
+    var cancelRefusal: String? { state?.cancelRefusal }
+
+    func cancelReply() {
+        guard canCancelReply, let seq = state?.reply?.seq else { return }
+        client?.cancelReply(seq: seq)
     }
 
     func send() {

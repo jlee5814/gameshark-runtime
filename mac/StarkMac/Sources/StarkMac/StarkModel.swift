@@ -106,6 +106,15 @@ final class StarkModel {
         client.retryReply(seq: seq)
     }
 
+    var canCancelReply: Bool { state.canCancelReply }
+
+    var cancelRefusal: String? { state.cancelRefusal }
+
+    func cancelReply() {
+        guard canCancelReply, let seq = state.reply?.seq else { return }
+        client.cancelReply(seq: seq)
+    }
+
     /// Set only for the demo model, so a fake answer is never mistaken for Stark's own.
     var modelBadge: String? { state.model?.fake == true ? "fake model" : nil }
 

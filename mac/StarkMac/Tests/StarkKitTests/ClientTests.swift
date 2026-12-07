@@ -67,6 +67,11 @@ final class FakeRuntime: @unchecked Sendable {
     var retries: [[Int]] = []
     /// When set, the next retry_reply is lost on the way and the connection drops.
     var dropNextRetry = false
+    var cancels: [[Int]] = []
+    var dropNextCancel = false
+    var cancelError: String?
+    var cancelMessage = "stale"
+    var cancelLands = true
     /// Memory (Phase 4.2): whether the snapshot advertises it, the saved list in wire form,
     /// each op id's first answer, and every memory op id received in order.
     var memoryFeature = false
@@ -190,6 +195,25 @@ final class FakeRuntime: @unchecked Sendable {
             t.push(["type": "result", "id": id, "data": [
                 "conversation_id": msg["conversation_id"]!, "seq": seq, "retry": retries.count,
                 "replayed": false]])
+        case "cancel_reply":
+            let seq = msg["seq"] as? Int ?? -1
+            let gen = msg["presence_gen"] as? Int ?? -1
+            cancels.append([seq, gen])
+            if dropNextCancel {
+                dropNextCancel = false
+                t.hangUp()
+                return
+            }
+            if let code = cancelError {
+                t.push(["type": "error", "id": id, "code": code, "message": cancelMessage])
+                return
+            }
+            guard gen == generation, surface == "mac" else {
+                t.push(["type": "error", "id": id, "code": "stale_presence", "message": "stale"])
+                return
+            }
+            t.push(["type": "result", "id": id, "data": [
+                "conversation_id": msg["conversation_id"]!, "seq": seq, "cancelled": cancelLands]])
         case "draft_ack":
             draftAcks.append(msg["handoff_id"] as? String ?? "")
             if dropNextDraftAck {
@@ -740,6 +764,116 @@ func eventually(_ timeout: TimeInterval = 5, _ cond: () -> Bool) -> Bool {
         Thread.sleep(forTimeInterval: 0.1)
         #expect(rt.lock.withLock { rt.retries }.isEmpty)
         #expect(c.state.lastError == "retry: not connected")
+    }
+
+    @Test func cancelReplyCarriesTheSeqAndHeldGeneration() throws {
+        let rt = FakeRuntime()
+        let c = try client(rt)
+        c.start()
+        defer { c.stop() }
+        #expect(eventually { c.state.connection == .live })
+        c.cancelReply(seq: 4)
+        #expect(eventually { rt.lock.withLock { rt.cancels } == [[4, 1]] })
+        #expect(c.state.lastError == nil)
+        #expect(c.state.cancelRefusal == nil)
+    }
+
+    @Test func aSuccessfulCancelDoesNotInventACanceledReply() throws {
+        let rt = FakeRuntime()
+        var thinking = activity("thinking", boot: "b1", inference: 1)
+        thinking["reply"] = ["seq": 1, "retry": 0, "state": "thinking"]
+        rt.activity = thinking
+        let c = try client(rt)
+        c.start()
+        defer { c.stop() }
+        #expect(eventually { c.state.canCancelReply })
+        c.cancelReply(seq: 1)
+        #expect(eventually { rt.lock.withLock { rt.cancels } == [[1, 1]] })
+        Thread.sleep(forTimeInterval: 0.2)
+        #expect(c.state.reply?.state == "thinking")
+        var failed = activity("blocked", boot: "b1")
+        failed["reply"] = ["seq": 1, "state": "failed", "error": "CallCancelled"]
+        push(rt, failed, rev: 1)
+        #expect(eventually { c.state.reply?.caption == "Canceled" && c.state.canRetryReply })
+        #expect(!c.state.canCancelReply)
+        #expect(c.state.cancelRefusal == nil)
+    }
+
+    @Test func aStaleCancelShowsTheRuntimeMessageAndRefreshesPresence() throws {
+        let rt = FakeRuntime()
+        let c = try client(rt)
+        c.start()
+        defer { c.stop() }
+        #expect(eventually { c.state.connection == .live })
+        rt.lock.withLock { rt.generation = 2 }
+        c.cancelReply(seq: 4)
+        #expect(eventually { c.state.cancelRefusal == "stale" })
+        #expect(c.state.lastError?.contains("stale_presence") == true)
+        #expect(eventually { c.state.presence?.generation == 2 })
+        c.cancelReply(seq: 4)
+        #expect(eventually { rt.lock.withLock { rt.cancels } == [[4, 1], [4, 2]] })
+    }
+
+    @Test func aCancelOfACommittedReplyShowsTheRuntimeMessageAndTheAnswer() throws {
+        let rt = FakeRuntime()
+        let c = try client(rt)
+        c.start()
+        defer { c.stop() }
+        #expect(eventually { c.state.connection == .live })
+        rt.lock.withLock {
+            rt.rows.append(Row(seq: 1, role: "user", content: "question"))
+            rt.rows.append(Row(seq: 2, role: "assistant", content: "the answer"))
+            rt.cancelError = "invalid"
+            rt.cancelMessage = "message 1 is not unanswered"
+        }
+        c.cancelReply(seq: 1)
+        #expect(eventually { c.state.cancelRefusal == "message 1 is not unanswered" })
+        #expect(eventually { c.state.rows.contains { $0.role == "assistant" && $0.content == "the answer" } })
+        #expect(c.state.reply?.error != "CallCancelled")
+    }
+
+    @Test func aCancelThatLosesTheRaceShowsTheCommittedAnswer() throws {
+        let rt = FakeRuntime()
+        var thinking = activity("thinking", boot: "b1", inference: 1)
+        thinking["reply"] = ["seq": 1, "retry": 0, "state": "thinking"]
+        rt.activity = thinking
+        let c = try client(rt)
+        c.start()
+        defer { c.stop() }
+        #expect(eventually { c.state.reply?.state == "thinking" && c.state.canCancelReply })
+        let idle = activity("idle", boot: "b1")
+        rt.lock.withLock {
+            rt.activity = idle
+            rt.rows.append(Row(seq: 1, role: "user", content: "question"))
+            rt.rows.append(Row(seq: 2, role: "assistant", content: "fast answer"))
+            rt.cancelLands = false
+        }
+        c.cancelReply(seq: 1)
+        #expect(eventually { c.state.rows.contains { $0.content == "fast answer" } })
+        #expect(eventually { c.state.reply == nil })
+        #expect(c.state.cancelRefusal == nil)
+    }
+
+    @Test func aCancelLostWithItsConnectionIsResent() throws {
+        let rt = FakeRuntime()
+        rt.dropNextCancel = true
+        let c = try client(rt)
+        c.start()
+        defer { c.stop() }
+        #expect(eventually { c.state.connection == .live })
+        c.cancelReply(seq: 4)
+        #expect(eventually { rt.lock.withLock { rt.cancels } == [[4, 1], [4, 1]] })
+        Thread.sleep(forTimeInterval: 0.2)
+        #expect(rt.lock.withLock { rt.cancels }.count == 2)
+    }
+
+    @Test func cancelWhileDisconnectedSendsNothing() throws {
+        let rt = FakeRuntime()
+        let c = try client(rt)
+        c.cancelReply(seq: 1)
+        Thread.sleep(forTimeInterval: 0.1)
+        #expect(rt.lock.withLock { rt.cancels }.isEmpty)
+        #expect(c.state.lastError == "cancel: not connected")
     }
 
     @Test func pushFromAnotherRuntimeInstanceIsDropped() throws {
