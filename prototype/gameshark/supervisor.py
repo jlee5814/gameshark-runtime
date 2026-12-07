@@ -436,6 +436,12 @@ class AgentSupervisor:
                 continue
             adapter = self.registry.get(intent["adapter"])
             eff: Effect = adapter.build_effect(intent)
+            if not self.grants.effective(intent["adapter"], eff.required_cap):
+                # The same check as a live emit. A revoked capability must not be widened
+                # by recovery, including an operator --retry that only armed the row.
+                # The effect stays pending for the day the grant returns.
+                outcomes.append(f"{row['key']}:unauthorized")
+                continue
             try:
                 external_id = self.journal.reconcile(eff)
             except DeadLetterEffect:
@@ -462,7 +468,7 @@ class AgentSupervisor:
                 # A retry leaves the inbox event dead, so replay will not close the duty.
                 # An effect that says it owns the duty is closed here; replay still
                 # overwrites the checkpoint when the event is pending.
-                if intent.get("closes_responsibility") and rid is not None:
+                if rid is not None and self.journal.owns_duty(intent):
                     self.responsibilities.transition(rid, "done", checkpoint="reconciled")
                 outcomes.append(f"{row['key']}:done")
         return outcomes

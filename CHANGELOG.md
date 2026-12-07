@@ -22,6 +22,15 @@ Versions follow the runtime's own milestones. The package version lives in
   blocks and is never dead-lettered. Dead-lettered effects take the same three resolve
   choices.
 
+### Fixed
+
+- Resolving an effect journaled before `closes_responsibility` and `inbox_event_id`
+  existed still clears the escalation. A one-shot duty ends, a dead inbox event whose
+  payload matches the intent is acknowledged, and a blocked recurring duty returns to
+  active instead of ending.
+- Recovery dispatch checks the durable grant before it sends. `--retry` after a
+  revocation leaves the effect pending and does not call the destination.
+
 ### Changed
 
 - A webhook redirect (3xx) is a definitive refusal. The client still never follows it,

@@ -61,6 +61,9 @@ HELD = {
     ABANDON: frozenset({"abandoned"}),
     RETRY: frozenset({"pending", "done"}),
 }
+# An intent written before closes_responsibility existed still names one of these duties,
+# and that one effect is what completes the duty.
+ONE_SHOT_DUTY = frozenset({"pr-review", "webhook-delivery", "assistant"})
 
 
 class ProbeKind(Enum):
@@ -158,12 +161,8 @@ class EffectJournal:
             # A retry leaves the inbox event dead so a process without this adapter cannot
             # replay it. Once the effect actually completes, that escalation is over.
             if status == "done":
-                event_id = intent.get("inbox_event_id")
-                if event_id:
-                    self.conn.execute(
-                        "UPDATE events SET status='acked' WHERE event_id=? AND status='dead'",
-                        (event_id,),
-                    )
+                self._ack_inbox(intent)
+                self._responsibility(intent, "done", "done", now)
 
     def perform_once(self, eff: Effect) -> str:
         """Perform a consequential effect at most once in observable consequence."""
@@ -261,13 +260,31 @@ class EffectJournal:
         if dead:
             raise DeadLetterEffect(f"effect {eff.key} refused by its destination")
 
+    def owns_duty(self, intent: dict) -> bool:
+        """Whether this effect is what completes its responsibility.
+
+        The flag wins when the intent carries it. An older intent does not: the duty
+        kind decides, and only a one-shot duty ends with the effect. A recurring duty
+        does not.
+        """
+        if "closes_responsibility" in intent:
+            return bool(intent["closes_responsibility"])
+        rid = intent.get("responsibility_id")
+        if not rid:
+            return False
+        row = self.conn.execute(
+            "SELECT kind FROM responsibilities WHERE id=? AND agent_id=?",
+            (rid, self.agent_id),
+        ).fetchone()
+        return row is not None and row["kind"] in ONE_SHOT_DUTY
+
     def _responsibility(self, intent: dict, state: str, checkpoint: str, now: float) -> None:
         """Update the duty this effect owns. Call inside the open write transaction.
 
-        Only an intent that says closes_responsibility: a recurring duty (one move inside
-        a standing responsibility) must not end because one of its effects did.
+        A recurring duty (one move inside a standing responsibility) must not end
+        because one of its effects did.
         """
-        if not intent.get("closes_responsibility"):
+        if not self.owns_duty(intent):
             return
         rid = intent.get("responsibility_id")
         if not rid:
@@ -278,15 +295,65 @@ class EffectJournal:
             (state, checkpoint, now, rid, self.agent_id),
         )
 
-    def _ack_inbox(self, intent: dict) -> None:
-        """Mark the escalated inbox event acked. Call inside the open write transaction."""
-        event_id = intent.get("inbox_event_id")
-        if not event_id:
+    def _clear_waiting_duty(self, key: str, intent: dict, checkpoint: str, now: float) -> None:
+        """Return a blocked recurring duty to active. Call inside the open write transaction.
+
+        The effect does not own the duty, but the duty is blocked and no other blocked
+        or dead-lettered effect names it, so leaving it blocked would hang the duty
+        after this resolution.
+        """
+        if self.owns_duty(intent):
             return
+        rid = intent.get("responsibility_id")
+        if not rid:
+            return
+        row = self.conn.execute(
+            "SELECT state FROM responsibilities WHERE id=? AND agent_id=?",
+            (rid, self.agent_id),
+        ).fetchone()
+        if row is None or row["state"] != "blocked":
+            return
+        others = self.conn.execute(
+            "SELECT intent FROM effects WHERE agent_id=? AND key!=? "
+            "AND status IN ('blocked', 'dead_letter')",
+            (self.agent_id, key),
+        ).fetchall()
+        for other in others:
+            if json.loads(other["intent"]).get("responsibility_id") == rid:
+                return
         self.conn.execute(
-            "UPDATE events SET status='acked' WHERE event_id=? AND status='dead'",
-            (event_id,),
+            "UPDATE responsibilities SET state='active', checkpoint=?, updated=? "
+            "WHERE id=? AND agent_id=?",
+            (checkpoint, now, rid, self.agent_id),
         )
+
+    def _ack_inbox(self, intent: dict) -> None:
+        """Mark the escalated inbox event acked. Call inside the open write transaction.
+
+        A current intent stores the event id. An older one does not: the dead event of
+        this adapter whose payload is carried on the intent is the same escalation.
+        """
+        event_id = intent.get("inbox_event_id")
+        if event_id:
+            self.conn.execute(
+                "UPDATE events SET status='acked' WHERE event_id=? AND status='dead'",
+                (event_id,),
+            )
+            return
+        adapter = intent.get("adapter")
+        if not adapter:
+            return
+        rows = self.conn.execute(
+            "SELECT event_id, payload FROM events WHERE adapter=? AND status='dead'",
+            (adapter,),
+        ).fetchall()
+        for row in rows:
+            payload = json.loads(row["payload"])
+            if payload and all(intent.get(k) == v for k, v in payload.items()):
+                self.conn.execute(
+                    "UPDATE events SET status='acked' WHERE event_id=? AND status='dead'",
+                    (row["event_id"],),
+                )
 
     def resolve(self, key: str, choice: str, who: str, note: str | None = None) -> str:
         """Apply one operator resolution. Return 'applied' or 'noop'.
@@ -329,6 +396,7 @@ class EffectJournal:
                 self._ack_inbox(intent)
             else:
                 self._responsibility(intent, "done", "abandoned", now)
+            self._clear_waiting_duty(key, intent, choice, now)
             # Kill here: the transaction has not committed, so recovery sees the old row.
             self._crash("R_mid_resolve")
         # Kill here: the resolution is durable and nothing has been dispatched.

@@ -90,7 +90,8 @@ Reliability gaps come before new companion features. Known and unresolved:
 - Cloud inference has never run live. Egress gating, auth redaction, and budgets are CI
   tested only.
 - An event whose capability was revoked stays pending until the grant returns. That inbox
-  case has no dead letter. A destination that refuses an effect does.
+  case has no dead letter. A retried effect whose capability is revoked stays pending
+  too, and recovery does not send it. A destination that refuses an effect does.
 - A transient destination failure retries for as long as it lasts. Dead letter is only
   for a rejection, not for an outage.
 - Single host. Lease takeover is tested between processes on one machine.

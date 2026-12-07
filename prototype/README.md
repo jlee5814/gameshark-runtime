@@ -106,9 +106,15 @@ N defaults to 3 (`AgentSupervisor(refusal_limit=...)`). A definitive refusal dea
 on the first rejection. `--retry` only arms the row: the same operation key is dispatched
 later by the checkpoint-before-effect path, and the destination's dedup still applies.
 The inbox event stays dead across `--retry`, so a process that does not host the adapter
-cannot replay it; the owner that does hosts it reconciles the pending row. `--landed` and
-`--abandon` send nothing. A duty whose intent sets `closes_responsibility` ends with the
-effect (`done`); a recurring duty does not.
+cannot replay it; the owner that does hosts it reconciles the pending row. That dispatch
+checks the durable grant first. A revoked capability leaves the row pending and sends
+nothing. `--landed` and `--abandon` send nothing. A duty the effect owns ends with it
+(`done`). The intent says so with `closes_responsibility`, and an older intent that
+omits the flag still owns a one-shot duty (`pr-review`, `webhook-delivery`, `assistant`).
+A recurring duty does not end. If that duty was blocked on this effect and no other
+blocked effect names it, the resolution returns the duty to `active`. An older intent
+also omits the inbox id: `--landed`, and the done-write after `--retry`, acknowledges the
+dead event of that adapter whose payload is carried on the intent.
 
 The choice, the lease owner (`resolved_by`), the time, and the note commit in the same
 fenced transaction as the status change. A stale generation commits nothing. Repeating
@@ -157,6 +163,9 @@ supervisor1        effect journal        GitHub (remote)        supervisor2 (res
 | ambiguous outcome blocks, never dead-letters | `test_ambiguous_outcome_blocks_rather_than_dead_letters` |
 | SIGKILL mid-resolve is the old row or the new row, and landed/abandon send nothing | `test_sigkill_during_resolve_keeps_old_or_new_and_sends_nothing` |
 | SIGKILL after retry, before dispatch; restart dispatches once | `test_sigkill_after_retry_dispatches_exactly_once` |
+| a legacy blocked effect still clears its duty and its dead inbox event | `test_a_legacy_blocked_effect_still_clears_its_escalation`, `test_a_legacy_retry_still_closes_the_duty_when_it_lands` |
+| a legacy recurring duty is not ended by resolving one effect | `test_resolving_a_legacy_recurring_duty_does_not_end_it` |
+| a revoked grant is not widened by recovery dispatch of a retry | `test_retry_after_a_revoked_grant_does_not_dispatch` |
 
 ## Acceptance criteria to test
 

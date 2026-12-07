@@ -9,6 +9,7 @@ next owner dispatches it once, under the same operation key, against a deduping 
 
 from __future__ import annotations
 
+import json
 import signal
 import subprocess
 import sys
@@ -22,7 +23,7 @@ from gameshark.errors import CrashInjected, FencedError
 from gameshark.store import connect
 from sims.webhook import op_key, webhook_event
 from stark import owner_token
-from tests.helpers import HOST
+from tests.helpers import AGENT, HOST, game_event, game_op, game_remote
 from tests.test_webhook_effect import BOTH, EVENT, KEY, boot, redeliver
 from tests.webhook_fixture import Fault, WebhookFixture
 
@@ -285,6 +286,99 @@ def test_sigkill_during_resolve_keeps_old_or_new_and_sends_nothing(paths, fx, ch
         assert row["status"] == ("done" if choice == "landed" else "abandoned")
         assert sup.responsibility_state(KEY) == "done"
     assert fx.posts() == 0 and fx.count(KEY) == 0
+    release(sup)
+
+
+def _legacy_intent(db, key: str) -> None:
+    """Drop the fields an effect journaled before this change did not store."""
+    conn = connect(db)
+    row = conn.execute("SELECT intent FROM effects WHERE key=?", (key,)).fetchone()
+    intent = json.loads(row["intent"])
+    intent.pop("closes_responsibility", None)
+    intent.pop("inbox_event_id", None)
+    conn.execute("UPDATE effects SET intent=? WHERE key=?", (json.dumps(intent), key))
+    conn.commit()
+    conn.close()
+
+
+def test_a_legacy_blocked_effect_still_clears_its_escalation(paths, fx):
+    """An upgraded database has the old intent: no duty flag and no inbox id."""
+    block(paths, fx)
+    _legacy_intent(paths["runtime"], KEY)
+    out = stark(paths["runtime"], "resolve", KEY, "--landed", "--note", NOTE)
+    assert out.returncode == 0 and "landed:applied" in out.stdout
+    sup = boot(paths, fx, BOTH)
+    assert sup.effect_status(KEY) == "done"
+    assert sup.responsibility_state(KEY) == "done"
+    assert sup.router.status(EVENT["event_id"]) == "acked"
+    assert fx.posts() == 0 and fx.count(KEY) == 0
+    release(sup)
+
+
+def test_a_legacy_retry_still_closes_the_duty_when_it_lands(paths, fx):
+    block(paths, fx)
+    _legacy_intent(paths["runtime"], KEY)
+    out = stark(paths["runtime"], "resolve", KEY, "--retry", "--note", "send it")
+    assert out.returncode == 0 and "retry:applied" in out.stdout
+    sup = boot(paths, fx, BOTH)
+    assert fx.count(KEY) == 1 and fx.posts() == 1
+    assert sup.effect_status(KEY) == "done"
+    assert sup.responsibility_state(KEY) == "done"
+    assert sup.router.status(EVENT["event_id"]) == "acked"
+    release(sup)
+
+
+def test_retry_after_a_revoked_grant_does_not_dispatch(paths, fx):
+    block(paths, fx)
+    sup = boot(paths, fx, BOTH)
+    sup.revoke("webhook", "webhook.deliver")
+    release(sup)
+    out = stark(paths["runtime"], "resolve", KEY, "--retry", "--note", "again")
+    assert out.returncode == 0 and "retry:applied" in out.stdout
+    sup = boot(paths, fx, BOTH)
+    assert sup.effect_status(KEY) == "pending"
+    assert fx.posts() == 0 and fx.count(KEY) == 0
+    assert sup.router.status(EVENT["event_id"]) == "dead"
+    assert sup.recover()["reconciled_effects"] == [f"{KEY}:unauthorized"]
+    release(sup)
+    sup = boot(paths, fx, BOTH)
+    assert sup.effect_status(KEY) == "pending" and fx.posts() == 0
+    release(sup)
+
+
+def test_resolving_a_legacy_recurring_duty_does_not_end_it(paths, fx):
+    """A standing duty blocked on one old effect goes back to active. It is not closed."""
+    sup = boot(paths, fx, BOTH, game=True)
+    assert sup.submit(game_event()) == "acked"
+    assert sup.responsibility_state("game:m1") == "active"
+    release(sup)
+    key = game_op(turn=2)
+    event = game_event(turn=2)
+    intent = {"adapter": "game", "match": "m1", "turn": 2, "responsibility_id": "game:m1"}
+    conn = connect(paths["runtime"])
+    conn.execute(
+        "INSERT INTO effects(key, agent_id, generation, status, external_id, intent, "
+        "created, updated) VALUES(?,?,?,?,?,?,?,?)",
+        (key, AGENT, 1, "blocked", None, json.dumps(intent), 1.0, 1.0),
+    )
+    conn.execute(
+        "INSERT INTO events(event_id, adapter, type, payload, status, delivered_count, "
+        "created) VALUES(?,?,?,?, 'dead', 1, ?)",
+        (event["event_id"], "game", "turn", json.dumps(event["payload"]), 1.0),
+    )
+    conn.execute(
+        "UPDATE responsibilities SET state='blocked', checkpoint='ambiguous' WHERE id=?",
+        ("game:m1",),
+    )
+    conn.commit()
+    conn.close()
+    out = stark(paths["runtime"], "resolve", key, "--landed", "--note", NOTE)
+    assert out.returncode == 0 and "landed:applied" in out.stdout
+    sup = boot(paths, fx, BOTH, game=True)
+    assert sup.effect_status(key) == "done"
+    assert sup.responsibility_state("game:m1") == "active"
+    assert sup.router.status(event["event_id"]) == "acked"
+    assert game_remote(paths).move_count(key) == 0
     release(sup)
 
 
