@@ -40,11 +40,15 @@ An outage is not ambiguity and not a refusal. A connection that never opened, a 
 a reset, a 408, a 425, a 429, or a 5xx raises EffectUnavailable: the effect stays pending,
 the refusal streak resets, and the next attempt reconciles before it sends.
 
-A refusal is a response that applied nothing and rejected the request. 401, 403, 404,
-405, 410, 422, and every 3xx (redirects are never followed, so the same request cannot
-succeed) are definitive: the effect dead-letters on that attempt. Any other 3xx/4xx
-except 408, 425, 429, and except 409 stale_fence, counts toward the consecutive limit
-and dead-letters at N. 409 stale_fence is a stale owner, not a refusal of the effect.
+A refusal is a 4xx that applied nothing and rejected the request, other than the
+transient 408, 425, and 429. 401, 403, 404, 405, 410, and 422 are definitive: the
+effect dead-letters on that attempt. Any other such 4xx, except 409 stale_fence,
+counts toward the consecutive limit and dead-letters at N. 409 stale_fence is a stale
+owner, not a refusal of the effect.
+
+A 3xx is not a refusal. This client never follows a redirect. A 303 after POST often
+means the destination already applied the effect, so the answer is ambiguous: the
+effect blocks, the same as an UNKNOWN probe, and is never dead-lettered.
 
 A lookup that is not a found id, not 404 {"found": false}, and not a transient status
 is UNKNOWN. That blocks. It is never counted as a refusal and never dead-lettered.
@@ -68,7 +72,8 @@ MAX_BODY = 64 * 1024
 DEFAULT_RETRY_AFTER = 5.0
 MAX_RETRY_AFTER = 300.0
 REFUSED_RETRY_AFTER = 60.0     # a refusal still under the dead-letter limit
-# The same request cannot succeed later. Anything else that rejects counts toward N.
+# The same request cannot succeed later. Any other rejecting 4xx counts toward N.
+# A 3xx is not in this set: it is ambiguous and blocks.
 DEFINITIVE_STATUS = frozenset({401, 403, 404, 405, 410, 422})
 IDEMPOTENCY_HEADER = "Idempotency-Key"
 FENCE_HEADER = "X-GameShark-Fence"
@@ -145,11 +150,16 @@ class WebhookClient:
         if status in (408, 425, 429) or status >= 500:
             raise EffectUnavailable(f"receiver answered {status} for {key}",
                                     self._retry_after(rh))
-        if status >= 300:
-            # 3xx is never followed. 4xx (except the transient ones above) applied nothing.
-            definitive = status in DEFINITIVE_STATUS or 300 <= status < 400
+        if 300 <= status < 400:
+            # Never followed. A 303 after POST often means the effect already landed,
+            # so this is ambiguous: block, and do not count it as a refusal.
+            raise AmbiguousEffect(
+                f"receiver answered {status} for {key}; redirect not followed")
+        if status >= 400:
+            # 4xx other than the transient statuses above applied nothing.
             raise EffectRefused(f"receiver refused {key} with {status}",
-                                definitive=definitive, retry_after=REFUSED_RETRY_AFTER)
+                                definitive=status in DEFINITIVE_STATUS,
+                                retry_after=REFUSED_RETRY_AFTER)
         raise EffectUnavailable(f"receiver answered {status} for {key}",
                                 self._retry_after(rh))
 

@@ -208,6 +208,11 @@ class EffectJournal:
         # duplicate dispatch a no op.
         try:
             external_id = eff.do(self.generation)
+        except AmbiguousEffect:
+            # The destination answered but the outcome cannot be classified (a redirect).
+            # Block. Do not touch the refusal streak and do not dead-letter.
+            self._write(eff.key, "blocked", eff.intent, None)
+            raise
         except EffectRefused as exc:
             self._mark_attempt(eff.key)
             self._record_refusal(eff, exc)

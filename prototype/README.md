@@ -161,6 +161,7 @@ supervisor1        effect journal        GitHub (remote)        supervisor2 (res
 | dead letter after N consecutive refusals | `test_dead_letter_after_n_consecutive_refusals` |
 | definitive refusal dead-letters on the first rejection | `test_definitive_refusal_dead_letters_on_the_first_rejection` |
 | ambiguous outcome blocks, never dead-letters | `test_ambiguous_outcome_blocks_rather_than_dead_letters` |
+| a redirect blocks, is never followed, and never dead-letters | `test_a_redirect_blocks_and_is_never_followed`, `test_consecutive_redirects_never_dead_letter` |
 | SIGKILL mid-resolve is the old row or the new row, and landed/abandon send nothing | `test_sigkill_during_resolve_keeps_old_or_new_and_sends_nothing` |
 | SIGKILL after retry, before dispatch; restart dispatches once | `test_sigkill_after_retry_dispatches_exactly_once` |
 | a legacy blocked effect still clears its duty and its dead inbox event | `test_a_legacy_blocked_effect_still_clears_its_escalation`, `test_a_legacy_retry_still_closes_the_duty_when_it_lands` |
@@ -944,9 +945,9 @@ infers the class: the adapter raises it, and a lookup that cannot answer is ambi
 | Not landed | lookup `404 {"found": false}`, or probe ABSENT, or a deduping receiver with no lookup | send under the same operation key |
 | Transient | connection never opened; timeout, reset, or HTTP error after connect; POST or lookup 408, 425, 429, or 500–599 | stay `pending`. The consecutive-refusal streak resets to 0. Retry after `Retry-After` or the default. Never blocked, never dead-lettered |
 | Stale fence | POST 409 `{"error": "stale_fence"}` | `StaleFenceRejected`. Not a refusal of the effect. The streak is unchanged |
-| Definitive refusal | POST 401, 403, 404, 405, 410, 422, or any 3xx (redirects are never followed, so this client cannot deliver that request) | nothing landed. `dead_letter` on this attempt, whatever N is |
-| Countable refusal | any other POST 4xx, including 400 and a 409 that is not a stale fence | nothing landed. `refusal_count` increments. Under N the row stays `pending` and retries after 60 s. At N it becomes `dead_letter` |
-| Ambiguous | probe UNKNOWN; a lookup that is not 200-with-id, not `404 {"found": false}`, and not a transient status (a bare 404, a 400, a 3xx, an unreadable body) | `blocked`. The streak is not incremented and not treated as a dead letter. The runtime does not guess |
+| Definitive refusal | POST 401, 403, 404, 405, 410, 422 | nothing landed. `dead_letter` on this attempt, whatever N is |
+| Countable refusal | any other POST 4xx, including 400 and a 409 that is not a stale fence. 408, 425, and 429 are transient, not refusals | nothing landed. `refusal_count` increments. Under N the row stays `pending` and retries after 60 s. At N it becomes `dead_letter` |
+| Ambiguous | probe UNKNOWN; POST 3xx (301, 302, 303, 307, 308, or any other redirect — never followed; a 303 after POST can mean the effect already landed); a lookup that is not 200-with-id, not `404 {"found": false}`, and not a transient status (a bare 404, a 400, a 3xx, an unreadable body) | `blocked`. The streak is not incremented and not treated as a dead letter. The runtime does not guess. N redirects in a row stay blocked |
 
 N defaults to 3 and is the supervisor's `refusal_limit`. `--retry` resets the streak.
 Dead-lettered rows appear in `stark effects list` and in `stark effects list --blocked`,
@@ -969,7 +970,8 @@ Other limits, each pinned by a test:
 - A receiver that ignores the fence cannot stop a stale owner that got past local
   fencing. Deduplication hides the repeat; without it the stale request applies.
 - A countable refusal (a 400) delivers nothing and, under N, retries after 60 s. A
-  definitive refusal dead-letters immediately. There is still no request signing.
+  definitive refusal (a non-transient 4xx in the definitive set) dead-letters immediately.
+  A redirect does neither: it blocks. There is still no request signing.
 
 ## Handoff fuzz
 

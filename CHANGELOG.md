@@ -33,8 +33,9 @@ Versions follow the runtime's own milestones. The package version lives in
 
 ### Changed
 
-- A webhook redirect (3xx) is a definitive refusal. The client still never follows it,
-  and the effect dead-letters on that response instead of retrying it.
+- A webhook redirect (3xx) is ambiguous, not a refusal. The client still never follows
+  it. The effect blocks, the same as an ambiguous probe, and is never dead-lettered.
+  Only a non-transient 4xx (not 408, 425, or 429) counts toward refusal or dead letter.
 
 ## 0.4.0
 

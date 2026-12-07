@@ -360,16 +360,39 @@ def test_a_definite_refusal_delivers_nothing_and_retries_slowly(paths, clock, fx
     sup.close()
 
 
-def test_a_redirect_is_never_followed(paths, clock, fx):
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_a_redirect_blocks_and_is_never_followed(paths, clock, fx, status):
+    """A 3xx is ambiguous. The client does not follow it, and the effect blocks."""
     other = WebhookFixture()
     try:
-        fx.faults.append(Fault("status", 307, {"Location": other.url}))
-        sup = boot(paths, fx, BOTH, clock=clock)
-        # A redirect is a definitive refusal: this client never follows it, so the effect
-        # dead-letters instead of retrying a request that cannot be delivered.
+        fx.faults.append(Fault("status", status, {"Location": other.url}))
+        sup = boot(paths, fx, BOTH, clock=clock, refusal_limit=1)
         assert sup.submit(EVENT) == "escalated"
-        assert sup.effect_status(KEY) == "dead_letter"
+        assert sup.effect_status(KEY) == "blocked"
+        assert sup.journal._get(KEY)["refusal_count"] == 0
         assert other.requests == [] and fx.count(KEY) == 0
+        sup.close()
+    finally:
+        other.stop()
+
+
+def test_consecutive_redirects_never_dead_letter(paths, clock, fx):
+    """N redirects in a row stay blocked. Limit 1 would dead-letter a real refusal."""
+    other = WebhookFixture()
+    try:
+        for status in (301, 302, 303):
+            fx.faults.append(Fault("status", status, {"Location": other.url}))
+        sup = boot(paths, fx, BOTH, clock=clock, refusal_limit=1)
+        assert sup.submit(EVENT) == "escalated"
+        for _ in range(2):
+            row = sup.journal._get(KEY)
+            assert row["status"] == "blocked" and row["refusal_count"] == 0
+            assert sup.resolve_effect(KEY, "retry") == "retry:applied"
+            assert f"{KEY}:blocked" in sup.recover()["reconciled_effects"]
+        row = sup.journal._get(KEY)
+        assert row["status"] == "blocked" and row["refusal_count"] == 0
+        assert fx.count(KEY) == 0 and fx.posts() == 3
+        assert other.requests == []
         sup.close()
     finally:
         other.stop()
