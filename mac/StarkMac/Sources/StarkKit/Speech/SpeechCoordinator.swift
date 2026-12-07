@@ -4,6 +4,11 @@ import Observation
 /// Stark's voice on one surface: feeds published states to SpeechMachine and carries out
 /// its effects on an engine and a store. It holds no GatewayClient, so speech can never
 /// send a command, write memory, or start inference.
+///
+/// It also speaks the updates the runtime let this surface interrupt for (Phase 4.5A): a
+/// ClientState.announcement, through NoticeMachine, fitted around replies. The claim
+/// itself is the client's; the app forwards canAnnounce to GatewayClient.setInterruptible
+/// so a surface that could not speak never claims.
 @MainActor @Observable
 public final class SpeechCoordinator {
     /// The row being read aloud; nil when Stark is silent.
@@ -11,8 +16,14 @@ public final class SpeechCoordinator {
     public private(set) var settings: VoiceSettings
     /// Replay is offered only where Stark could speak on his own.
     public private(set) var canReplay = false
+    /// An update's line is being read aloud (never a row: speakingSeq stays nil for it).
+    public private(set) var speakingNotice = false
+    /// This surface could speak an update now: armed and not muted. The app forwards it
+    /// to GatewayClient.setInterruptible, which gates the claim.
+    public private(set) var canAnnounce = false
 
     @ObservationIgnored private var machine: SpeechMachine
+    @ObservationIgnored private var notices = NoticeMachine()
     @ObservationIgnored private let engine: any SpeechEngine
     @ObservationIgnored private let store: any SpeechStore
     /// Diagnostic lines (SpeechDiagnostic): ids and reasons, never a row's text.
@@ -84,6 +95,7 @@ public final class SpeechCoordinator {
         let before = machine
         let fx = machine.step(e, load: { store.integer($0) })
         if trace != nil { explain(e, before: before, cause: cause) }
+        var replySpoke = false
         for f in fx {
             switch f {
             case .persist(let key, let seq):
@@ -96,18 +108,53 @@ public final class SpeechCoordinator {
                     if case .replay = e { origin = .replay } else { origin = .auto }
                     log(.accepted(id, origin: origin, chars: text.count))
                 }
+                replySpoke = true
                 engine.speak(Utterance(id: id, text: text, voice: settings))
             }
         }
+        announce(e, replySpoke: replySpoke)
         speakingSeq = machine.speaking?.seq
+        speakingNotice = notices.speaking != nil
         canReplay = machine.isArmed
+        canAnnounce = machine.isArmed && !machine.muted
+    }
+
+    /// The update line, after the reply machine has had the event: replies come first.
+    private func announce(_ e: SpeechMachine.Event, replySpoke: Bool) {
+        if replySpoke { notices.replyStarted() }        // the engine replaced the line
+        let armed = machine.isArmed, muted = machine.muted, busy = machine.speaking != nil
+        let fx: [NoticeMachine.Effect]
+        switch e {
+        case .state(let s):
+            // A state older than one already seen is not news here either.
+            guard s.revision >= lastState?.revision ?? Int.min else { return }
+            fx = notices.observe(s.announcement, armed: armed, muted: muted, busy: busy)
+        case .finished(let id):
+            fx = notices.finished(id, armed: armed, muted: muted, busy: busy)
+        case .stop, .interrupted:
+            fx = notices.silence()
+        case .setMuted(let on), .setSuspended(let on), .setListening(let on):
+            fx = on ? notices.silence() : []
+        case .replay:
+            fx = []
+        }
+        if let why = notices.lastDrop { log(.noticeDropped(why)) }
+        for f in fx {
+            switch f {
+            case .stopEngine:
+                engine.stop()
+            case .speak(let id, let text):
+                log(.accepted(id, origin: .auto, chars: text.count))
+                engine.speak(Utterance(id: id, text: text, voice: settings))
+            }
+        }
     }
 
     /// Logs what one step decided, comparing the machine before and after; gate lines
     /// appear only on a change, so a steady stream of states logs nothing.
     private func explain(_ e: SpeechMachine.Event, before: SpeechMachine,
                          cause: SpeechDiagnostic.Cause?) {
-        if let cause { log(.stopped(cause, playing: before.speaking)) }
+        if let cause { log(.stopped(cause, playing: before.speaking ?? notices.speaking)) }
         switch e {
         case .setMuted(let m) where m != before.muted:
             log(.muted(m))
@@ -116,7 +163,7 @@ public final class SpeechCoordinator {
         case .setListening(let l) where l != before.listening:
             log(.listening(l))
         case .finished(let id):
-            log(before.speaking == id ? .finished(id) : .staleFinish(id))
+            log(before.speaking == id || notices.speaking == id ? .finished(id) : .staleFinish(id))
         default:
             break
         }

@@ -194,6 +194,74 @@ final class IntegrationTests {
         stopDaemon()
     }
 
+    /// `stark.py <args>` against this test's database, as an operator runs it.
+    func stark(_ args: [String]) throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        p.arguments = ["uv", "run", "python", "stark.py", "--db",
+                       dir.appendingPathComponent("runtime.db").path] + args
+        p.currentDirectoryURL = prototype
+        var env = Self.cleanEnvironment()
+        env["GAMESHARK_TRANSPORT"] = "tests.file_transport:make"
+        env["GAMESHARK_FIXTURE"] = dir.appendingPathComponent("github.json").path
+        p.environment = env
+        p.standardOutput = FileHandle(forWritingAtPath: "/dev/null")
+        p.standardError = p.standardOutput
+        try p.run()
+        p.waitUntilExit()
+        #expect(p.terminationStatus == 0)
+    }
+
+    /// The feed end to end (Phase 4.5A): the real monitor files two updates, the real
+    /// runtime offers one for interruption and grants it to this surface once, and none of
+    /// it enters the conversation.
+    @Test func aFailedCheckIsClaimedOnceStaysOutOfTheChatAndSurvivesRestart() throws {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let github: [String: Any] = [
+            "check_runs": [["id": 1, "name": "test", "status": "completed",
+                            "conclusion": "failure", "completed_at": stamp,
+                            "html_url": "https://github.test/ci/1"]],
+            "reviews": [["id": 1, "state": "APPROVED", "body": "", "submitted_at": stamp,
+                         "user": ["login": "alice", "type": "User"]]]]
+        try JSONSerialization.data(withJSONObject: github)
+            .write(to: dir.appendingPathComponent("github.json"))
+        try stark(["watch", "acme/widget#42", "--backfill"])
+        try startDaemon()
+        let c = client()
+        c.setInterruptible(true)                  // this surface's voice is ready
+        c.start()
+        defer { c.stop() }
+        #expect(eventually(15) { c.state.connection == .live && c.state.feedAvailable })
+        #expect(eventually(15) { c.state.feed.unread == 2 && c.state.feed.urgent == 1 })
+        // Under the standing mode only the failure may interrupt.
+        #expect(eventually(10) { c.state.announcement != nil })
+        let a = try #require(c.state.announcement)
+        #expect(a.count == 1 && a.items.map(\.kind) == ["ci_failure"])
+        #expect(FeedText.line(a) == "widget 42: CI test concluded failure.")
+        #expect(eventually(10) {
+            c.state.feed.items.first(where: { $0.kind == "ci_failure" })?.announced == true
+        })
+        #expect(c.state.feed.offered.isEmpty)
+        #expect(c.state.rows.allSatisfy { $0.role == "system" })   // an update is not a message
+
+        stopDaemon()
+        try startDaemon()
+        #expect(eventually(30) { c.state.connection == .live })
+        Thread.sleep(forTimeInterval: 2.5)        // more polls: nothing is filed or offered again
+        #expect(c.state.connection == .live && c.state.feed.unread == 2)
+        #expect(c.state.feed.offered.isEmpty && c.state.announcement?.id == a.id)
+
+        c.ackFeed()
+        #expect(eventually(10) { c.state.feed.unread == 0 && c.state.feed.items.isEmpty })
+        c.quiet(for: 3600)
+        #expect(eventually(10) {
+            c.state.feed.attention.effective == .quiet && c.state.attentionOp == nil
+        })
+        #expect(c.state.feed.attention.mode == .urgent)
+        #expect(c.state.feed.attention.quietUntil != nil)
+        stopDaemon()
+    }
+
     // MARK: paired device over the LAN gateway
 
     var lanInfo: URL { dir.appendingPathComponent("gateway/stark.sock.lan.json") }

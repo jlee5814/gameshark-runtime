@@ -125,6 +125,19 @@ public struct ClientState: Equatable, Sendable {
         return op.pin ?? loadout.inferred
     }
 
+    /// The runtime serves the feed commands (its snapshot lists the feature).
+    public var feedAvailable = false
+    /// Stark's updates and the attention mode, from feed and feed pushes: the runtime's
+    /// view, never a local list. Kept while disconnected; a new identity resets it.
+    public var feed: FeedView = .empty
+    /// The last interruption the runtime granted this surface. A voice speaks it once
+    /// (NoticeMachine); it is never rebuilt from the feed.
+    public var announcement: Announcement?
+    /// A mode change not yet answered. It goes out when live.
+    public var attentionOp: AttentionOp?
+    /// Only the surface holding Stark, live, may mark updates read.
+    public var canAckFeed: Bool { connection.isLive && isActiveSurface && feedAvailable }
+
     /// Publish order, rising across every client in the process: a consumer that receives
     /// states out of order (a Task hop) can tell a late one from news. 0 before any publish.
     public var revision = 0
@@ -210,7 +223,8 @@ public final class GatewayClient: @unchecked Sendable {
 
     private enum Pending {
         case snapshot, sync, send(String), readyOut(String), ackIn(String), jack(String),
-             draftAck(String), retryReply(Int), memoryList, memory(String), loadout(String)
+             draftAck(String), retryReply(Int), memoryList, memory(String), loadout(String),
+             feedList, feedAck, feedAnnounce(String), attention(String)
     }
 
     public enum JackDirection: String, Sendable {
@@ -269,6 +283,23 @@ public final class GatewayClient: @unchecked Sendable {
     private var loadoutSent = false
     /// memory_list asked on this connection.
     private var memoryListed = false
+    /// feed asked on this connection.
+    private var feedListed = false
+    private var attentionSent = false
+    /// Whether this surface could interrupt right now (its voice is armed and unmuted).
+    /// The app sets it; false until then, so a surface that cannot speak never spends an
+    /// update's one interruption.
+    private var interruptible = false
+    /// A claim the runtime has not answered. Kept across reconnects and resent under the
+    /// same op id: the runtime answers a resend with its first answer, so a lost reply
+    /// neither loses the interruption nor repeats it.
+    private var announceOwed: (op: String, ids: [Int])?
+    /// feed_announce sent on this connection and awaiting a result.
+    private var announceSent = false
+    /// Ids a claim was already answered for, won or not. They are not asked for again
+    /// until the runtime sends a new feed view or presence changes, so a declined offer
+    /// that still shows in a view not yet refreshed never becomes a request loop.
+    private var announceAsked: Set<Int> = []
 
     private struct DraftAttempt {
         var draft: CarriedDraft
@@ -464,6 +495,55 @@ public final class GatewayClient: @unchecked Sendable {
         return id
     }
 
+    /// Whether this surface can interrupt the user now. Turning it on claims whatever the
+    /// runtime currently offers; turning it off only stops new claims.
+    public func setInterruptible(_ on: Bool) {
+        queue.async {
+            guard self.interruptible != on else { return }
+            self.interruptible = on
+            if on { self.claimOffers() }
+        }
+    }
+
+    /// Mark updates read: the given ids, or everything unread for nil. Needs presence, as
+    /// a chat send does; the feed push that follows carries the new view.
+    public func ackFeed(_ ids: [Int]? = nil) {
+        queue.async {
+            guard self.st.canAckFeed, let gen = self.st.presence?.generation else {
+                self.st.lastError = "feed: not the active surface"
+                self.publish()
+                return
+            }
+            var fields: [String: Any] = ["presence_gen": gen]
+            if let ids { fields["ids"] = ids } else { fields["all"] = true }
+            self.request("feed_ack", .feedAck, fields)
+        }
+    }
+
+    /// Set the standing attention mode. Any live surface may, wherever Stark is. Returns
+    /// the op id; a newer call replaces an op not yet sent.
+    @discardableResult
+    public func setAttention(_ mode: AttentionMode) -> String {
+        enqueueAttention(.mode(mode))
+    }
+
+    /// Nothing interrupts for this many seconds; the standing mode returns after.
+    @discardableResult
+    public func quiet(for seconds: Double) -> String {
+        enqueueAttention(.quiet(seconds: seconds))
+    }
+
+    private func enqueueAttention(_ change: AttentionOp.Change) -> String {
+        let id = "\(config.surface)-at-" + UUID().uuidString.lowercased()
+        queue.async {
+            self.st.attentionOp = AttentionOp(id: id, change: change)
+            self.attentionSent = false
+            self.flushAttention()
+            self.publish()
+        }
+        return id
+    }
+
     private func enqueueMemory(_ kind: MemoryOp.Kind) -> String {
         let id = "\(config.surface)-mem-" + UUID().uuidString.lowercased()
         queue.async {
@@ -529,6 +609,9 @@ public final class GatewayClient: @unchecked Sendable {
         memorySent = []
         memoryListed = false
         loadoutSent = false
+        feedListed = false
+        attentionSent = false
+        announceSent = false
         haveSnapshot = false
         haveSync = false
         clearActivity()
@@ -690,6 +773,12 @@ public final class GatewayClient: @unchecked Sendable {
                 st.loadout = .standard
                 st.loadoutOp = nil
                 loadoutSent = false
+                // Updates and claims belong to an identity too.
+                st.feed = .empty
+                st.announcement = nil
+                st.attentionOp = nil
+                announceOwed = nil
+                announceAsked = []
                 st.outbox.removeAll { if case .pending = $0.status { false } else { true } }
             }
             st.identity = w.identity
@@ -745,6 +834,16 @@ public final class GatewayClient: @unchecked Sendable {
             if st.memoryAvailable && !memoryListed {
                 memoryListed = true
                 request("memory_list", .memoryList)
+            }
+            st.feedAvailable = s.features?.contains("feed") == true
+            if let c = s.feed {
+                st.feed.unread = c.unread
+                st.feed.urgent = c.urgent
+            }
+            if let a = s.attention { st.feed.attention = a }
+            if st.feedAvailable && !feedListed {
+                feedListed = true
+                request("feed", .feedList)
             }
             if let d = s.draft {
                 offer(d)
@@ -825,6 +924,33 @@ public final class GatewayClient: @unchecked Sendable {
                 st.loadoutOp = nil
                 loadoutSent = false
             }
+        case .feedList:
+            st.feed = try Wire.decode(Result<FeedView>.self, from: body).data
+            announceAsked = []
+        case .feedAck:
+            let r = try Wire.decode(Result<FeedAckResult>.self, from: body).data
+            st.feed.unread = r.unread
+            st.feed.urgent = r.urgent
+        case .feedAnnounce(let op):
+            announceSent = false
+            let r = try Wire.decode(Result<FeedAnnounceResult>.self, from: body).data
+            guard let owed = announceOwed, owed.op == op else { break }
+            announceOwed = nil
+            announceAsked.formUnion(owed.ids)
+            if !r.announce.isEmpty {
+                let won = Set(r.announce)
+                st.announcement = Announcement(
+                    id: op, items: st.feed.items.filter { won.contains($0.id) },
+                    count: r.announce.count)
+                trace("announce op=\(op) ids=\(r.announce.count) replayed=\(r.replayed)")
+            }
+        case .attention(let opId):
+            let r = try Wire.decode(Result<AttentionSetResult>.self, from: body).data
+            st.feed.attention = r.attention
+            if st.attentionOp?.id == opId {
+                st.attentionOp = nil
+                attentionSent = false
+            }
         }
         if haveSnapshot && haveSync && st.connection != .live {
             st.connection = .live
@@ -835,7 +961,10 @@ public final class GatewayClient: @unchecked Sendable {
             sendRetry()
             flushMemoryOps()
             flushLoadout()
+            flushAttention()
         }
+        // After every result: a claim waits for a live session, presence, and a closed jack.
+        claimOffers()
         publish()
     }
 
@@ -903,6 +1032,26 @@ public final class GatewayClient: @unchecked Sendable {
             if code == "fenced" || code == "draining" { break }
             st.loadoutOp = nil
             st.lastError = "loadout: \(code)"
+        case .feedList:
+            st.lastError = "feed: \(code)"
+        case .feedAck:
+            st.lastError = "feed_ack: \(code)"
+            if code == "stale_presence" { request("snapshot", .snapshot) }
+        case .feedAnnounce(let op):
+            announceSent = false
+            guard let owed = announceOwed, owed.op == op else { break }
+            // Ownership moved mid claim and nothing landed: the same claim goes again once
+            // live. Any other refusal is final: this surface may not interrupt for these.
+            if code == "fenced" || code == "draining" { break }
+            announceOwed = nil
+            announceAsked.formUnion(owed.ids)
+            if code == "stale_presence" { request("snapshot", .snapshot) }
+        case .attention(let opId):
+            guard st.attentionOp?.id == opId else { break }
+            attentionSent = false
+            if code == "fenced" || code == "draining" { break }
+            st.attentionOp = nil
+            st.lastError = "attention: \(code)"
         case .snapshot, .sync:
             st.lastError = "\(code): \(message ?? "")"
         }
@@ -922,6 +1071,8 @@ public final class GatewayClient: @unchecked Sendable {
             st.handoff = p.handoff
             if p.presence.surface != config.surface { st.incomingDraft = nil }   // stale now
             followHandoff()
+            announceAsked = []                      // a jack that closed may free a claim
+            claimOffers()
             let holder = p.presence.surface
             if holder != p.presence.home, holder != config.surface, st.deviceNames[holder] == nil {
                 request("snapshot", .snapshot)      // a device paired since our snapshot
@@ -942,6 +1093,10 @@ public final class GatewayClient: @unchecked Sendable {
             st.memoryInject = p.inject
         case "loadout":
             st.loadout = try Wire.decode(Event<LoadoutState>.self, from: body).data
+        case "feed":
+            st.feed = try Wire.decode(Event<FeedView>.self, from: body).data
+            announceAsked = []
+            claimOffers()
         default:
             return
         }
@@ -1054,6 +1209,38 @@ public final class GatewayClient: @unchecked Sendable {
         loadoutSent = true
         request("loadout_set", .loadout(op.id),
                 ["op_id": op.id, "override": op.pin?.rawValue ?? NSNull()])
+    }
+
+    private func flushAttention() {
+        guard st.connection == .live, st.feedAvailable, !attentionSent,
+              let op = st.attentionOp else { return }
+        attentionSent = true
+        var fields: [String: Any] = ["op_id": op.id]
+        switch op.change {
+        case .mode(let m): fields["mode"] = m.rawValue
+        case .quiet(let seconds): fields["quiet_for_s"] = seconds
+        }
+        request("attention_set", .attention(op.id), fields)
+    }
+
+    /// Claim the interruptions the runtime offers, when this surface could speak them: it
+    /// is live, holds presence, sees no open jack, the mode is not quiet, and its voice
+    /// is ready (setInterruptible). One claim at a time. The runtime decides what the
+    /// claim wins; only its answer becomes an Announcement.
+    private func claimOffers() {
+        guard st.connection == .live, st.feedAvailable, !announceSent,
+              let p = st.presence, p.surface == config.surface, st.handoff == nil else { return }
+        if announceOwed == nil {
+            let ids = st.feed.offered.filter { !announceAsked.contains($0) }
+            guard interruptible, !ids.isEmpty, st.feed.attention.effective != .quiet
+            else { return }
+            announceOwed = ("\(config.surface)-fa-" + UUID().uuidString.lowercased(),
+                            Array(ids.prefix(100)))
+        }
+        guard let owed = announceOwed else { return }
+        announceSent = true
+        request("feed_announce", .feedAnnounce(owed.op),
+                ["op_id": owed.op, "ids": owed.ids, "presence_gen": p.generation])
     }
 
     private func setStatus(_ id: String, _ status: OutgoingMessage.Status) {
