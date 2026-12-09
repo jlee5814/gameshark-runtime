@@ -1,9 +1,10 @@
 # Stark acts: chips and operator approval (Phase 5A design)
 
-Status: design only. Nothing here is implemented, and no code changes with this
-document. Every shipped command still reads from GitHub with `GET` and writes to no
-external service. The section Decisions for the operator lists what must be settled
-before step 1 is built.
+Status: design, with step 2 of the plan implemented against a loopback receiver only
+(see Step 2 as built). Step 1 exists as two open pull requests by another author, #55
+and #56. No shipped command carries a chip, and every shipped command still reads from
+GitHub with `GET` and writes to no external service. The section Decisions for the
+operator lists what must be settled before step 4.
 
 Stark watches and speaks. He cannot act: a failed check reaches the feed, and the
 operator still opens a browser to rerun it. This design gives Stark a first way to change
@@ -24,8 +25,9 @@ Four parts, each small.
    writes a row through the existing `GrantStore`. Removing it is a revocation, checked
    at dispatch and kept across restarts (I6). No chip is slotted by default.
 3. **A proposal is one request to use a slotted chip once.** A deterministic rule files
-   it in the same transaction as the update that prompted it. The first rule: a
-   `ci_failure` update proposes rerunning that failed job. The model cannot file one.
+   it from the durable update that prompted it, keyed by that update, so a restart or a
+   replayed delivery files nothing more. The first rule: a `ci_failure` update proposes
+   rerunning that failed job. The model cannot file one.
 4. **Approval is one fenced decision, made where Stark is.** The surface that holds
    presence sends approve or decline for one proposal. An approved proposal runs once
    through the effect journal, and its outcome returns to the feed as an update.
@@ -44,18 +46,23 @@ operator's name, standing approvals, and approval from a sleeping phone.
 | A decision only the holder of presence may make, never during a jack | `AttentionStore.announce` (Phase 4.5A, PR #53) |
 | A place every surface already reads | the feed (Phase 4.5A) |
 
-Two gaps in the README's Open work become blocking once a real write exists, so this
-phase closes them first:
+Two gaps in the README's Open work become blocking once a real write exists:
 
 - A blocked effect stays blocked. There is no operator workflow to resolve one.
 - A destination that refuses forever has no dead letter path; the event retries without
   end.
 
+Both are closed by #55 (`stark effects resolve KEY --landed | --retry | --abandon`, and
+a `dead_letter` state after a definitive or repeated refusal) and #56 (a revoked grant
+dead-letters without sending). They are step 1 of the plan. Step 2 is built on top of
+them and follows their journal states instead of inventing its own.
+
 ## Invariants
 
-- **A1. No approval, no effect.** A chip's effect is journaled only for a proposal in
-  state `approved`. The move from `approved` to `running` and the journal's intent row
-  commit in one fenced transaction.
+- **A1. No approval, no effect.** Only an approve decision moves a proposal toward the
+  journal. `approved` becomes `running` in one fenced transaction, and the chips adapter
+  journals an intent only for a proposal it reads as approved and running. A crash
+  between the two leaves `running` with no intent, which the next pump dispatches.
 - **A2. One decision.** A proposal is decided at most once. A resend of the same
   `op_id` returns the first answer. A different decision afterward is refused.
 - **A3. Only where Stark is.** A decision is accepted only from the surface that holds
@@ -88,28 +95,36 @@ phase closes them first:
 | `expired` | nobody decided in time | terminal |
 | `withdrawn` | the chip was removed or the prompting update no longer applies | terminal |
 | `approved` | decided yes; not yet journaled | dispatch |
-| `running` | intent journaled; the journal owns it now | journal outcome |
-| `done` | the effect landed once; external id recorded | terminal |
 | `stale` | approved, but the world changed before dispatch; nothing sent | terminal |
-| `refused` | the destination gave a definite refusal; nothing landed | terminal |
-| `blocked` | the outcome is unknown; waits for the operator to resolve | resolve |
+| `running` | on its way through the journal, which owns it now | journal outcome |
+| `blocked` | the outcome is unknown; waits for the operator | `stark effects resolve` |
+| `dead_letter` | refused by the destination, or its slot was revoked; nothing landed | `stark effects resolve` |
+| `done` | the effect landed once; external id recorded | terminal |
+| `abandoned` | the operator resolved it as never to be sent | terminal |
 
-Recovery follows the journal. On start, a proposal found `approved` is dispatched or
-ends `stale`; one found `running` reconciles through its effect key, and a journal row
-already `done` marks it `done` without sending again.
+After approval the journal is the authority and the proposal only follows it. An effect
+row that is pending or absent is tried; `done` ends the proposal; `blocked` and
+`dead_letter` wait for the operator's resolve, where `--landed` ends it done, `--retry`
+returns the effect to pending, and `--abandon` ends it. Where the receiver neither
+deduplicates nor answers a lookup, a retried effect blocks again: the journal still
+cannot know, and only `--landed` or `--abandon` ends it.
+
+Recovery follows the journal too. On start the supervisor reconciles pending chip
+effects like any other, and a proposal found `approved` is dispatched or ends `stale`.
 
 ## Crash matrix
 
 | Crash | State on disk | On restart |
 |---|---|---|
 | after the proposal row commits | `proposed` | offered again; nothing sent |
-| after the decision commits, before intent | `approved` | precondition check, then dispatch |
+| `P_after_decision`: the decision committed | `approved` | precondition check, then dispatch |
+| `P_after_running`: marked running, no intent yet | `running`, no effect row | dispatch |
 | journal point B, after intent | `running`, effect `pending` | probe, then adopt or send |
 | journal point C, after the remote call | `running`, effect `pending` | probe finds it; adopt, do not send |
 | journal point D, after done | `running`, effect `done` | mark `done` |
 
 Points B to D are the cases `tests/test_webhook_effect.py` already kills with `SIGKILL`
-over HTTP. Step 1 reruns them with a proposal on top.
+over HTTP. Step 2 reruns all five with a proposal on top.
 
 ## The first real chip
 
@@ -172,7 +187,7 @@ urgent one when it ends `blocked`.
 
 Operator CLI: `stark chip list`, `stark chip slot ci.rerun --repo owner/name`,
 `stark chip unslot ci.rerun`, `stark proposals`, `stark approve ID`, `stark decline ID`,
-`stark effects resolve KEY --landed ID | --never-sent`.
+`stark effects resolve KEY --landed | --retry | --abandon` (the last one is #55's).
 
 ## Threats
 
@@ -192,12 +207,13 @@ Each step is one pull request with its tests, as the router was built.
 
 0. This document.
 1. **Kernel gaps.** Resolve a blocked effect from the CLI, with the operator stating
-   what happened. A dead letter state for a destination that refuses forever. Both
-   against the loopback fixture.
+   what happened. A dead letter state for a destination that refuses forever. Open as
+   #55 and #56.
 2. **Proposals in the runtime.** Tables `proposals` and `proposal_ops`,
    `gameshark/approvals.py`, a chip registry, and a fixture chip over the loopback
    webhook. Unit tests for every refusal, the crash matrix with `SIGKILL`, and seeded
    random histories checked against A1 to A7 after every step. No real destination.
+   Built; see below.
 3. **Wire and CLI.** The two commands, the push, the snapshot field, and the CLI, with
    headless Mac and phone clients, as the feed's gateway tests use (PR #53).
 4. **`ci.rerun`.** The one `POST`, its contract measured in the opt in live harness
@@ -208,6 +224,45 @@ Each step is one pull request with its tests, as the router was built.
 
 Steps 1 to 3 change nothing the outside world can see. The first external write is
 step 4, and it needs the decisions below.
+
+## Step 2 as built
+
+| Module | Contents |
+|---|---|
+| `gameshark/chips.py` | the `Chip` protocol, `ChipRegistry`, `cap`, `digest`, `effect_key`, and `ChipsAdapter`, the only path from a proposal to the journal |
+| `gameshark/approvals.py` | `ApprovalStore`: `slot`, `unslot`, `propose`, `sweep`, `decide`, `decide_as_operator`, `tick`, `pump`; `Rule`; `ProposalError` |
+| `gameshark/store.py` | tables `proposals` and `proposal_ops` |
+| `gameshark/supervisor.py` | `enable_chips`, `pump_proposals` |
+| `sims/webhook_chip.py` | `webhook.notify`, a chip over the loopback webhook contract. No shipped command registers it |
+
+What differs from the first draft of this document, and why:
+
+- Proposals are filed by an idempotent sweep over the feed's rows, keyed by the update,
+  not inside the update's own transaction. The update is durable first, the proposal is
+  a function of it, and the feed's insert stays untouched.
+- A slot is not retroactive. Only updates newer than the slot prompt a proposal.
+- Proposals are their own durable queue. They do not pass through the inbox, and an
+  event addressed to the chips adapter is refused.
+- The post approval states are the journal's (`blocked`, `dead_letter`, `abandoned`)
+  because #55 and #56 define them.
+
+Tests, `tests/test_proposals.py` (95): slots and filing; one delivery after approval
+and none before, not even a lookup; decline; resend and reuse of an operation id; ghost
+surface, stale generation, and an open jack; the digest; expiry at the decision and at
+the pump; a precondition that fails or cannot answer; unslot and bare revocation before
+and after the intent; outage, lost answer, unknowable outcome, definitive and repeated
+refusal, each with the operator's resolve; the adapter refusing anything not approved;
+a process without the chip; a stale owner; five crash points in process across three
+receiver contracts and under real `SIGKILL`; and 30 seeded random histories checked
+against A1 to A7 after every step, with a coverage test so a quiet generator fails.
+
+Mutation check by hand, not committed: 16 edits, each removing one guard. 15 were
+caught. The survivor skips the pump's own check for a blocked effect, and the journal
+refuses that dispatch anyway, so the behavior is the same.
+
+Not built in step 2: any wire command, any CLI, any surface, any rule in a shipped
+command, and any chip that reaches a real service. An approved proposal waits forever
+in a process that does not carry its chip; nothing times it out.
 
 ## Success criteria
 
