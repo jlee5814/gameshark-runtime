@@ -46,7 +46,7 @@ model. Nothing else in the runtime calls one.
 | v0.2 | a `stark` daemon and CLI that monitor real GitHub pull requests, read only | implemented | CI, plus two live soaks against GitHub on 2026-10-14. Design: [github-monitor.md](architecture/github-monitor.md) |
 | v0.3 | inference router: one OpenAI compatible provider contract (SGLang, MLX, LM Studio, cloud), capability and budget admission, a fenced inference journal, model lifecycle tracking, drain then fence handoff | implemented, steps 0 to 7 | CI against a loopback SSE fixture and a fake provider; live runs against local SGLang on 2026-10-15. The cloud path is CI tested and has never run live. Design: [inference-router.md](architecture/inference-router.md) |
 | v0.4 | Stark companion: fenced presence, two phase Jack In, StarkMac, Stark Pocket | in progress; phases below | CI for the runtime side; hand acceptance on a physical iPhone for the device side. Design: [stark-companion.md](architecture/stark-companion.md) |
-| v0.5 | chips and operator approval: Stark's first write to an external service, one approved action at a time | design only | none. Design: [stark-approvals.md](architecture/stark-approvals.md) |
+| v0.5 | chips and operator approval: Stark's first write to an external service, one approved action at a time | design, with the runtime's approval path built against a loopback receiver; no shipped command carries a chip | tests, not yet run in CI: invariants A1 to A7, five crash points, real subprocess kills, seeded random histories. Design: [stark-approvals.md](architecture/stark-approvals.md) |
 
 v0.4 by phase. Automated means the runtime behavior runs in CI. Accepted by hand means one
 recorded run on StarkMac and a physical iPhone for the listed scenarios, which is an

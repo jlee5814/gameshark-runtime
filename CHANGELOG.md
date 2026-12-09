@@ -5,6 +5,14 @@ Versions follow the runtime's own milestones. The package version lives in
 
 ## Unreleased
 
+### Added (Phase 5A, step 2)
+
+- Proposals and operator approval in the runtime (`gameshark/approvals.py`,
+  `gameshark/chips.py`): a slotted chip runs once, through the effect journal, only
+  after the surface that holds Stark approves that one use. Tested against a loopback
+  receiver. No shipped command carries a chip, and nothing new reaches the outside
+  world. Design: `architecture/stark-approvals.md`.
+
 ### Added
 
 - `stark effects list` and `stark effects list --blocked` (blocked and dead-lettered rows).
