@@ -30,7 +30,9 @@ from pathlib import Path
 
 from gameshark.activity import ActivityTracker
 from gameshark.adapters import Adapter, AdapterContext, AdapterRegistry
+from gameshark.approvals import PROPOSAL_TTL_S, ApprovalStore, Rule
 from gameshark.authz import GrantStore
+from gameshark.chips import ChipRegistry, ChipsAdapter
 from gameshark.clock import Clock
 from gameshark.conversation import SurfaceConversation
 from gameshark.effects import DEFAULT_REFUSAL_LIMIT, Effect, EffectJournal
@@ -112,6 +114,9 @@ class AgentSupervisor:
         self.loadout: LoadoutStore | None = None
         # What runs right now, for surfaces. In memory and read only: never durable state.
         self.activity = ActivityTracker()
+        self._chips_cfg: tuple[ChipRegistry, tuple[Rule, ...], float] | None = None
+        self.approvals: ApprovalStore | None = None
+        self.chips_adapter: ChipsAdapter | None = None
 
     # ------------------------------------------------------------------ crash hook
     def _maybe_crash(self, label: str) -> None:
@@ -145,6 +150,25 @@ class AgentSupervisor:
         """
         self._presence_home = home
         self._presence_timeouts = timeouts
+
+    def enable_chips(self, chips: ChipRegistry, rules: Sequence[Rule] = (),
+                     ttl_s: float = PROPOSAL_TTL_S) -> None:
+        """Carry chips: typed actions that run only for an approved proposal (Phase 5A).
+
+        Call before start(). Carrying a chip grants nothing; the operator slots it.
+        """
+        self._chips_cfg = (chips, tuple(rules), ttl_s)
+
+    def pump_proposals(self) -> list[tuple[int, str]]:
+        """File what the rules owe, then advance approved proposals through the journal.
+
+        Returns (proposal id, new state) for each change, a new proposal included. A no
+        op without chips.
+        """
+        if self.approvals is None or self.chips_adapter is None:
+            return []
+        filed = [(pid, "proposed") for pid in self.approvals.sweep()]
+        return filed + self.approvals.pump(self.chips_adapter)
 
     def _start_inference(self) -> None:
         cfg = self._inference_cfg
@@ -253,6 +277,15 @@ class AgentSupervisor:
             self.conn, self.lease, self.generation, self.clock, dispatch=self._dispatch,
             cancel=self.lifecycle.token,
         )
+        if self._chips_cfg is not None:
+            chips, rules, ttl_s = self._chips_cfg
+            self.approvals = ApprovalStore(
+                self.conn, self.agent_id, self.identity.uuid, self.lease, self.generation,
+                self.presence, self.grants, chips, self.clock, rules=rules, ttl_s=ttl_s,
+                crash=self._maybe_crash)
+            if self.chips_adapter is None:
+                self.chips_adapter = ChipsAdapter(chips)
+                self._declared.append(self.chips_adapter)
         for adapter in self._declared:
             self.registry.register(adapter)
             # Record declared caps without overriding a prior revocation (durable authz).

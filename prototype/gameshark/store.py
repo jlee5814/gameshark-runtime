@@ -67,6 +67,45 @@ CREATE TABLE IF NOT EXISTS effects (
     updated     REAL NOT NULL
 );
 
+-- v0.5 (Phase 5A): one request to use a slotted chip once. A proposal's chip, scope, and
+-- params never change after insert; digest covers all three. op_key is the dedup anchor:
+-- the same prompting update never files a second proposal. Nothing external happens
+-- before state is approved, and the effect journal owns the outcome from running on.
+CREATE TABLE IF NOT EXISTS proposals (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id    TEXT NOT NULL,
+    op_key      TEXT NOT NULL,
+    chip        TEXT NOT NULL,
+    scope       TEXT NOT NULL,         -- what the slot was granted for, a repository
+    params      TEXT NOT NULL,         -- JSON, typed fields only
+    digest      TEXT NOT NULL,         -- what a surface displayed and the operator approved
+    update_key  TEXT,                  -- notifications.op_key of the update that prompted it
+    state       TEXT NOT NULL,         -- proposed | declined | expired | withdrawn | approved
+                                       -- | stale | running | blocked | dead_letter | done
+                                       -- | abandoned
+    created     REAL NOT NULL,
+    expires     REAL NOT NULL,         -- an undecided proposal lapses here
+    decided_at  REAL,
+    decided_by  TEXT,                  -- the surface, or cli for the operator CLI
+    decided_gen INTEGER,               -- presence generation of the deciding surface
+    decided_op  TEXT,
+    effect_key  TEXT,                  -- effects.key once running
+    outcome     TEXT,                  -- the external id, or why it ended
+    updated     REAL NOT NULL,
+    UNIQUE (agent_id, op_key)
+);
+
+-- One row per decision request, so a resend gets its first answer and nothing else.
+CREATE TABLE IF NOT EXISTS proposal_ops (
+    agent_id    TEXT NOT NULL,
+    op_id       TEXT NOT NULL,
+    proposal_id INTEGER NOT NULL,
+    decision    TEXT NOT NULL,         -- approve | decline
+    state       TEXT NOT NULL,         -- the proposal's state after the first answer
+    created     REAL NOT NULL,
+    PRIMARY KEY (agent_id, op_id)
+);
+
 -- v0.2: durable monitor cursor and authorization scope per monitored pull request.
 CREATE TABLE IF NOT EXISTS monitor_state (
     agent_id    TEXT NOT NULL,
